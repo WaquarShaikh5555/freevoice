@@ -1,0 +1,275 @@
+'use client';
+
+import Link from 'next/link';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { apiRequest, type Capabilities, type Job, type Voice } from '@/lib/api';
+import { AudioPlayer } from './AudioPlayer';
+import { ReferenceRecorder } from './ReferenceRecorder';
+
+type Mode = 'tts' | 'clone';
+
+export function Studio({ mode }: { mode: Mode }) {
+  const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
+  const [voices, setVoices] = useState<Voice[]>([]);
+  const [catalogError, setCatalogError] = useState('');
+  const [text, setText] = useState('');
+  const [language, setLanguage] = useState('');
+  const [voice, setVoice] = useState('');
+  const [reference, setReference] = useState<File | null>(null);
+  const [transcript, setTranscript] = useState('');
+  const [consent, setConsent] = useState(false);
+  const [job, setJob] = useState<Job | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState('');
+  const [statusError, setStatusError] = useState('');
+
+  const loadCatalog = useCallback(async () => {
+    try {
+      const result = await apiRequest<Capabilities>('/capabilities');
+      setCapabilities(result);
+      setCatalogError('');
+      if (result.languages.length && !language) setLanguage(result.languages[0].code);
+      if (result.voices.length) {
+        setVoices(result.voices);
+        setVoice((current) => current || result.voices[0].voice);
+      } else if (result.model.ready) {
+        try {
+          const actualVoices = await apiRequest<Voice[]>('/voices');
+          setVoices(actualVoices);
+          setVoice((current) => current || actualVoices[0]?.voice || '');
+        } catch {
+          setVoices([]);
+        }
+      }
+    } catch (cause) {
+      setCatalogError(cause instanceof Error ? cause.message : 'The backend is unavailable.');
+    }
+  }, [language]);
+
+  useEffect(() => { loadCatalog(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (capabilities?.model.ready) return;
+    const timer = window.setInterval(loadCatalog, 5000);
+    return () => window.clearInterval(timer);
+  }, [capabilities?.model.ready, loadCatalog]);
+
+  useEffect(() => {
+    if (!job || (job.status !== 'queued' && job.status !== 'processing')) return;
+    const timer = window.setTimeout(async () => {
+      try {
+        const updated = await apiRequest<Job>(`/jobs/${job.job_id}`);
+        setJob(updated);
+        setStatusError('');
+      } catch (cause) {
+        setStatusError(cause instanceof Error ? cause.message : 'Could not check the job status.');
+      }
+    }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [job?.job_id, job?.status]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const working = submitting || job?.status === 'queued' || job?.status === 'processing';
+  const modelReady = Boolean(capabilities?.model.ready);
+  const modelFailed = capabilities?.model.state === 'failed';
+  const languages = capabilities?.languages || [];
+  const canGenerate = useMemo(() => {
+    if (!modelReady || working) return false;
+    if (!text.trim() || !language) return false;
+    if (mode === 'tts') return Boolean(voice);
+    return Boolean(reference && transcript.trim() && consent);
+  }, [modelReady, working, text, language, mode, voice, reference, transcript, consent]);
+
+  const generate = async () => {
+    setError('');
+    setStatusError('');
+    setJob(null);
+    setSubmitting(true);
+    try {
+      let created: Job;
+      if (mode === 'tts') {
+        created = await apiRequest<Job>('/generate/tts', {
+          method: 'POST',
+          body: JSON.stringify({ text, language, voice }),
+        });
+      } else {
+        const body = new FormData();
+        body.append('reference_audio', reference as File);
+        body.append('reference_transcript', transcript);
+        body.append('text', text);
+        body.append('language', language);
+        body.append('consent', String(consent));
+        created = await apiRequest<Job>('/generate/clone', { method: 'POST', body });
+      }
+      setJob(created);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Generation could not be started.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const retryStatus = async () => {
+    if (!job) return;
+    setStatusError('');
+    try { setJob(await apiRequest<Job>(`/jobs/${job.job_id}`)); }
+    catch (cause) { setStatusError(cause instanceof Error ? cause.message : 'Could not check the job status.'); }
+  };
+
+  const title = mode === 'clone' ? 'Clone a voice. responsibly.' : 'Give your words a voice.';
+  const description = mode === 'clone'
+    ? 'Upload a reference recording or use your microphone. You control the source audio and confirm permission before generation.'
+    : 'Turn text into speech with the open MOSS-TTS-Nano model. Real CPU inference, no paid API.';
+
+  return (
+    <div>
+      <section className="mb-8 flex flex-col justify-between gap-6 lg:flex-row lg:items-end">
+        <div className="max-w-2xl">
+          <p className="eyebrow mb-3">FreeVoice / {mode === 'clone' ? 'Voice cloning' : 'Studio'}</p>
+          <h1 className="text-4xl font-semibold tracking-[-0.055em] text-white sm:text-5xl lg:text-6xl">{title}</h1>
+          <p className="mt-4 max-w-xl text-sm leading-6 text-muted sm:text-base">{description}</p>
+        </div>
+        <div className="flex shrink-0 items-center gap-2 text-xs text-muted">
+          <span className="rounded-full border border-line px-3 py-1.5">~100M parameters</span>
+          <span className="rounded-full border border-line px-3 py-1.5">ONNX · CPU</span>
+        </div>
+      </section>
+
+      <div className="mb-6 inline-flex rounded-xl border border-line bg-panel p-1" aria-label="Generation mode">
+        <Link href="/tts" className={`rounded-lg px-4 py-2 text-sm transition ${mode === 'tts' ? 'bg-[#252b1d] text-accent' : 'text-muted hover:text-white'}`}>Text to speech</Link>
+        <Link href="/clone" className={`rounded-lg px-4 py-2 text-sm transition ${mode === 'clone' ? 'bg-[#252b1d] text-accent' : 'text-muted hover:text-white'}`}>Voice cloning</Link>
+      </div>
+
+      {catalogError && (
+        <div role="alert" className="mb-6 flex flex-col gap-3 rounded-xl border border-red-900/60 bg-red-950/20 p-4 text-sm text-red-200 sm:flex-row sm:items-center sm:justify-between">
+          <span>Backend unavailable: {catalogError}</span>
+          <button type="button" className="btn-secondary !py-2" onClick={loadCatalog}>Retry connection</button>
+        </div>
+      )}
+      {!modelReady && !catalogError && modelFailed && (
+        <div role="alert" className="mb-6 rounded-xl border border-red-900/60 bg-red-950/20 p-4 text-sm text-red-200">
+          <p className="font-medium">The model could not load.</p>
+          <p className="mt-1 break-words leading-5">{capabilities?.model.error || 'The backend did not provide an error detail.'}</p>
+          <p className="mt-2 text-xs leading-5 text-red-300">Restore access to the official weight repositories and restart the backend. Generation remains disabled.</p>
+        </div>
+      )}
+      {!modelReady && !catalogError && !modelFailed && (
+        <div className="mb-6 flex items-center gap-3 rounded-xl border border-[#494327] bg-[#1b190f] p-4 text-sm text-[#e4d9a7]">
+          <span className="h-2 w-2 animate-pulse rounded-full bg-amber-400" />
+          The model is loading or the backend is warming up. Generation will unlock when it is ready.
+        </div>
+      )}
+
+      <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_370px]">
+        <div className="space-y-6">
+          {mode === 'clone' && (
+            <section className="panel p-5 sm:p-6">
+              <div className="mb-5 flex items-start justify-between gap-4">
+                <div>
+                  <h2 className="text-lg font-semibold tracking-tight">Reference voice</h2>
+                  <p className="mt-1 text-sm text-muted">The audio and transcript must describe the same speaker.</p>
+                </div>
+                <span className="rounded-md border border-line px-2 py-1 text-[10px] uppercase tracking-wider text-muted">step 01</span>
+              </div>
+              <ReferenceRecorder value={reference} onChange={setReference} />
+              <div className="mt-5">
+                <label className="label" htmlFor="reference-transcript">Reference transcript</label>
+                <textarea id="reference-transcript" className="field min-h-24 resize-y" value={transcript} onChange={(event) => setTranscript(event.target.value)} maxLength={1000} placeholder="Type exactly what is said in the reference recording…" />
+                <p className="mt-2 text-xs text-muted">Required. Keep it concise and accurate.</p>
+              </div>
+              <label className="mt-5 flex cursor-pointer items-start gap-3 rounded-xl border border-line bg-[#0d0f11] p-4">
+                <input type="checkbox" className="mt-0.5 h-4 w-4 accent-[#d6f96f]" checked={consent} onChange={(event) => setConsent(event.target.checked)} />
+                <span className="text-sm leading-5 text-[#c5cbd0]">I own this voice or have explicit permission to clone it. I will not use it for deceptive impersonation.</span>
+              </label>
+            </section>
+          )}
+
+          <section className="panel p-5 sm:p-6">
+            <div className="mb-5 flex items-start justify-between gap-4">
+              <div>
+                <h2 className="text-lg font-semibold tracking-tight">{mode === 'clone' ? 'Target text' : 'Text to speak'}</h2>
+                <p className="mt-1 text-sm text-muted">{mode === 'clone' ? 'This is the new speech you want to generate.' : 'Up to 1,000 characters per generation.'}</p>
+              </div>
+              <span className="shrink-0 text-xs tabular-nums text-muted">{text.length}/1000</span>
+            </div>
+            <textarea
+              className="field min-h-44 resize-y text-base leading-7 sm:min-h-52"
+              value={text}
+              onChange={(event) => setText(event.target.value)}
+              maxLength={1000}
+              placeholder={mode === 'clone' ? 'Enter the new words for this voice…' : 'Enter something worth hearing…'}
+            />
+            <div className="mt-5 grid gap-4 sm:grid-cols-2">
+              <div>
+                <label className="label" htmlFor="language">Language</label>
+                <select id="language" className="field" value={language} onChange={(event) => setLanguage(event.target.value)} disabled={!languages.length}>
+                  {!languages.length && <option value="">Loading languages…</option>}
+                  {languages.map((item) => <option key={item.code} value={item.code}>{item.name} ({item.code})</option>)}
+                </select>
+              </div>
+              {mode === 'tts' ? (
+                <div>
+                  <label className="label" htmlFor="voice">Built-in voice</label>
+                  <select id="voice" className="field" value={voice} onChange={(event) => setVoice(event.target.value)} disabled={!voices.length}>
+                    {!voices.length && <option value="">Loading voices…</option>}
+                    {voices.map((item) => <option key={item.voice} value={item.voice}>{item.voice}{item.language ? ` · ${item.language}` : ''}</option>)}
+                  </select>
+                </div>
+              ) : (
+                <div className="flex items-end">
+                  <div className="rounded-xl border border-line bg-[#0d0f11] px-4 py-3 text-sm text-muted">Voice source<br /><span className="mt-1 block text-white">{reference ? 'Uploaded reference' : 'Not selected'}</span></div>
+                </div>
+              )}
+            </div>
+            <p className="mt-3 text-xs leading-5 text-muted">MOSS detects language from the text. The selector validates the requested language against the model card; Hindi is not supported.</p>
+            <button type="button" className="btn-primary mt-6 w-full sm:w-auto" disabled={!canGenerate} onClick={generate}>
+              {submitting ? 'Starting…' : working ? 'Generating…' : mode === 'clone' ? 'Clone voice & generate' : 'Generate speech'}
+              {!working && <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12h14m-5-5 5 5-5 5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg>}
+            </button>
+          </section>
+        </div>
+
+        <aside className="space-y-5 lg:sticky lg:top-28">
+          <section className="panel p-5 sm:p-6">
+            <div className="mb-5 flex items-center justify-between">
+              <h2 className="text-lg font-semibold tracking-tight">Output</h2>
+              <span className="text-[10px] uppercase tracking-[0.16em] text-muted">WAV</span>
+            </div>
+            {job?.status === 'completed' ? (
+              <AudioPlayer job={job} />
+            ) : job?.status === 'failed' ? (
+              <div role="alert" className="rounded-xl border border-red-900/60 bg-red-950/20 p-4 text-sm text-red-200">
+                <p className="font-medium">Generation failed</p>
+                <p className="mt-2 leading-5">{job.error || 'The model could not generate this request.'}</p>
+              </div>
+            ) : working ? (
+              <div className="rounded-xl border border-line bg-[#0d0f11] p-5">
+                <div className="mb-4 flex items-center gap-3">
+                  <span className="h-3 w-3 animate-pulse rounded-full bg-accent" />
+                  <p className="text-sm font-medium capitalize">{job?.status === 'queued' ? 'Waiting in queue' : 'Processing on CPU'}</p>
+                </div>
+                <p className="text-xs leading-5 text-muted">One inference worker is active. Keep this page open; there is no fake progress or estimated finish time.</p>
+                <div className="mt-4 h-1 overflow-hidden rounded-full bg-line"><div className="h-full w-1/3 animate-pulse rounded-full bg-accent" /></div>
+              </div>
+            ) : (
+              <div className="flex min-h-48 flex-col items-center justify-center rounded-xl border border-dashed border-[#343a40] px-5 text-center">
+                <svg width="30" height="30" viewBox="0 0 24 24" fill="none" aria-hidden="true" className="mb-4 text-[#687079]"><path d="M4 10v4M8 7v10M12 4v16M16 8v8M20 10v4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" /></svg>
+                <p className="text-sm font-medium text-[#c5cbd0]">Nothing generated yet</p>
+                <p className="mt-2 text-xs leading-5 text-muted">Your preview and WAV download will appear here after a successful generation.</p>
+              </div>
+            )}
+            {statusError && (
+              <div className="mt-4 rounded-lg border border-amber-900/60 bg-amber-950/20 p-3 text-xs text-amber-100">
+                <p>{statusError}</p>
+                <button type="button" className="mt-2 underline underline-offset-4" onClick={retryStatus}>Check status again</button>
+              </div>
+            )}
+            {error && <p role="alert" className="mt-4 rounded-lg border border-red-900/60 bg-red-950/20 p-3 text-sm leading-5 text-red-200">{error}</p>}
+          </section>
+          <section className="rounded-2xl border border-line p-5">
+            <p className="text-xs font-semibold uppercase tracking-[0.16em] text-muted">Private by design</p>
+            <p className="mt-3 text-xs leading-5 text-muted">Reference audio is temporary. Generated files expire automatically. No account or paid inference provider is required.</p>
+          </section>
+        </aside>
+      </div>
+    </div>
+  );
+}

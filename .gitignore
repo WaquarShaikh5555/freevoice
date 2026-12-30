@@ -1,0 +1,30 @@
+# Python environments and caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Model weights, generated audio and temporary uploads
+backend/models/
+backend/tmp/
+generated_audio/
+*.onnx
+*.data
+*.safetensors
+*.pt
+*.pth
+
+# Frontend build output and dependencies
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/tsconfig.tsbuildinfo
+
+# Environment files and logs (keep examples trackable)
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store

@@ -1,0 +1,38 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root { color-scheme: dark; }
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0;
+  background: #0b0c0e;
+  color: #f2f4f5;
+  font-family: Inter, ui-sans-serif, system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+::selection { background: #d6f96f; color: #0b0c0e; }
+button, a, input, textarea, select { -webkit-tap-highlight-color: transparent; }
+button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible {
+  outline: 2px solid #d6f96f;
+  outline-offset: 3px;
+}
+.field {
+  @apply w-full rounded-xl border border-line bg-[#0d0f11] px-4 py-3 text-sm text-white placeholder:text-[#626a73] transition focus:border-[#657044] focus:outline-none;
+}
+.label {
+  @apply mb-2 block text-xs font-medium uppercase tracking-[0.14em] text-[#aab1b8];
+}
+.btn-primary {
+  @apply inline-flex items-center justify-center gap-2 rounded-xl bg-accent px-5 py-3 text-sm font-semibold text-[#11130d] transition hover:bg-[#e4ff91] disabled:cursor-not-allowed disabled:opacity-40;
+}
+.btn-secondary {
+  @apply inline-flex items-center justify-center gap-2 rounded-xl border border-line bg-[#15181b] px-4 py-2.5 text-sm font-medium text-[#e5e8ea] transition hover:border-[#4b535b] hover:bg-[#1b1f23] disabled:cursor-not-allowed disabled:opacity-40;
+}
+.panel {
+  @apply rounded-2xl border border-line bg-panel;
+}
+.eyebrow {
+  @apply text-[11px] font-semibold uppercase tracking-[0.2em] text-accent;
+}

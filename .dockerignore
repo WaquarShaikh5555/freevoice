@@ -1,0 +1,15 @@
+.git
+.gitignore
+**/.venv
+**/__pycache__
+**/.pytest_cache
+frontend/node_modules
+frontend/.next
+frontend/out
+backend/models
+backend/tmp
+generated_audio
+**/*.onnx
+**/*.data
+.env
+.env.*

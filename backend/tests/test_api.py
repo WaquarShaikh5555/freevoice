@@ -1,0 +1,81 @@
+from __future__ import annotations
+
+import io
+import time
+
+import soundfile as sf
+
+from .conftest import wav_bytes
+
+
+def wait_for_job(client, job_id: str, timeout: float = 5.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        response = client.get(f"/jobs/{job_id}")
+        assert response.status_code == 200
+        payload = response.json()
+        if payload["status"] in {"completed", "failed"}:
+            return payload
+        time.sleep(0.03)
+    raise AssertionError("job did not finish")
+
+
+def test_health_and_capabilities_are_real_api_responses(api):
+    client, _, _, _ = api
+    health = client.get("/health")
+    assert health.status_code == 200
+    assert health.json()["model_ready"] is True
+    capabilities = client.get("/capabilities").json()
+    assert len(capabilities["languages"]) == 20
+    assert capabilities["voices"][0]["voice"] == "TestVoice"
+    assert capabilities["limits"]["worker_count"] == 1
+
+
+def test_tts_job_returns_playable_wav_and_download(api):
+    client, _, _, _ = api
+    created = client.post("/generate/tts", json={"text": "Hello from FreeVoice", "language": "en", "voice": "TestVoice"})
+    assert created.status_code == 202, created.text
+    job = wait_for_job(client, created.json()["job_id"])
+    assert job["status"] == "completed", job
+    audio = client.get(job["audio_url"])
+    assert audio.status_code == 200
+    assert audio.headers["content-type"].startswith("audio/wav")
+    info = sf.info(io.BytesIO(audio.content))
+    assert info.samplerate == 48000
+    assert info.duration > 0
+
+
+def test_clone_validates_consent_transcript_and_removes_reference(api):
+    client, runtime, _, tmp_path = api
+    base = {"reference_transcript": "This is the reference.", "text": "New target speech", "language": "en", "consent": "true"}
+    denied = client.post("/generate/clone", data={**base, "consent": "false"}, files={"reference_audio": ("ref.wav", wav_bytes(), "audio/wav")})
+    assert denied.status_code == 400
+    empty_transcript = client.post("/generate/clone", data={**base, "reference_transcript": ""}, files={"reference_audio": ("ref.wav", wav_bytes(), "audio/wav")})
+    assert empty_transcript.status_code == 400
+    created = client.post("/generate/clone", data=base, files={"reference_audio": ("ref.wav", wav_bytes(), "audio/wav")})
+    assert created.status_code == 202, created.text
+    job = wait_for_job(client, created.json()["job_id"])
+    assert job["status"] == "completed", job
+    assert runtime.last_prompt_text == "This is the reference."
+    assert runtime.last_reference_path
+    from pathlib import Path
+    assert not Path(runtime.last_reference_path).exists()
+    assert len(list(tmp_path.glob("*.wav"))) == 1  # generated output only
+
+
+def test_invalid_language_upload_and_corrupt_audio_are_rejected(api):
+    client, _, _, _ = api
+    unsupported = client.post("/generate/tts", json={"text": "hello", "language": "hi", "voice": "TestVoice"})
+    assert unsupported.status_code == 400
+    bad_type = client.post("/generate/clone", data={"reference_transcript": "words", "text": "target", "language": "en", "consent": "true"}, files={"reference_audio": ("ref.txt", b"text", "text/plain")})
+    assert bad_type.status_code == 400
+    corrupt = client.post("/generate/clone", data={"reference_transcript": "words", "text": "target", "language": "en", "consent": "true"}, files={"reference_audio": ("ref.wav", b"not audio", "audio/wav")})
+    assert corrupt.status_code == 400
+    missing = client.post("/generate/tts", json={"text": "hello"})
+    assert missing.status_code == 422
+
+
+def test_unknown_job_and_audio_are_not_found(api):
+    client, _, _, _ = api
+    assert client.get("/jobs/not-a-job").status_code == 404
+    assert client.get("/audio/00000000000000000000000000000000").status_code == 404

@@ -1,0 +1,14 @@
+# FreeVoice inference backend dependencies.
+# The ONNX inference path intentionally has NO PyTorch dependency
+# (see docs/MODEL_LICENSES.md). WeTextProcessing is optional and only
+# used when ENABLE_WETEXT=true (it requires pynini; see README).
+fastapi>=0.110.0
+uvicorn[standard]>=0.29.0
+python-multipart>=0.0.9
+pydantic>=2.0
+onnxruntime>=1.20.0
+numpy>=1.24
+sentencepiece>=0.1.99
+soundfile>=0.12.1
+scipy>=1.11
+huggingface_hub>=0.23.0

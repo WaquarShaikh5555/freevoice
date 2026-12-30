@@ -1,0 +1,209 @@
+"""Bounded single-worker job queue with bounded in-memory retention.
+
+Free-tier CPU hosts cannot run concurrent inference safely. This module
+serializes all generation work through one worker thread and enforces a
+bounded active queue plus per-IP active-job caps.
+"""
+from __future__ import annotations
+
+import logging
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Callable, Optional
+
+logger = logging.getLogger("freevoice.queue")
+
+
+class JobStatus(str, Enum):
+    QUEUED = "queued"
+    PROCESSING = "processing"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+@dataclass
+class Job:
+    job_id: str
+    mode: str  # "tts" or "clone"
+    client_ip: str
+    created_at: float
+    language: Optional[str] = None
+    voice: Optional[str] = None
+    status: JobStatus = JobStatus.QUEUED
+    started_at: Optional[float] = None
+    finished_at: Optional[float] = None
+    error: Optional[str] = None
+    audio_path: Optional[str] = None
+    duration_seconds: Optional[float] = None
+    sample_rate: Optional[int] = None
+    work: Optional[Callable[[], dict]] = field(default=None, repr=False)
+    cleanup: Optional[Callable[[], None]] = field(default=None, repr=False)
+
+
+class JobQueue:
+    def __init__(
+        self,
+        *,
+        max_queue: int,
+        max_active_per_ip: int,
+        worker_fn: Callable[[Job], None],
+        retention_seconds: int = 3600,
+        max_queue_wait_seconds: int = 300,
+    ) -> None:
+        self._max_queue = max_queue
+        self._max_active_per_ip = max_active_per_ip
+        self._worker_fn = worker_fn
+        self._retention_seconds = retention_seconds
+        self._max_queue_wait_seconds = max_queue_wait_seconds
+        self._jobs: dict[str, Job] = {}
+        self._order: list[str] = []
+        self._lock = threading.Condition()
+        self._stop = False
+        self._thread = threading.Thread(target=self._run, name="freevoice-worker", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        callbacks: list[Callable[[], None]] = []
+        with self._lock:
+            self._stop = True
+            for job in self._jobs.values():
+                if job.status == JobStatus.QUEUED:
+                    job.status = JobStatus.FAILED
+                    job.error = "Server shutting down; the job was cancelled."
+                    job.finished_at = time.time()
+                    if job.cleanup:
+                        callbacks.append(job.cleanup)
+            self._lock.notify_all()
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception:
+                logger.exception("queue cleanup failed")
+
+    def enqueue(self, *, mode: str, client_ip: str, work: Callable[[], dict], language: Optional[str] = None, voice: Optional[str] = None, cleanup: Optional[Callable[[], None]] = None) -> Job:
+        with self._lock:
+            if self._stop:
+                raise QueueFullError("The server is shutting down. Please try again later.")
+            active_for_ip = sum(
+                1
+                for jid in self._order
+                if self._jobs[jid].client_ip == client_ip
+                and self._jobs[jid].status in (JobStatus.QUEUED, JobStatus.PROCESSING)
+            )
+            if active_for_ip >= self._max_active_per_ip:
+                raise QueueFullError(
+                    f"Too many active jobs for your address (limit {self._max_active_per_ip}). "
+                    "Please wait for your current job to finish."
+                )
+            queued = sum(1 for jid in self._order if self._jobs[jid].status == JobStatus.QUEUED)
+            if queued >= self._max_queue:
+                raise QueueFullError(
+                    f"The server is busy (queue limit {self._max_queue} reached). Please try again shortly."
+                )
+            job = Job(
+                job_id=uuid.uuid4().hex,
+                mode=mode,
+                client_ip=client_ip,
+                created_at=time.time(),
+                language=language,
+                voice=voice,
+                work=work,
+                cleanup=cleanup,
+            )
+            self._jobs[job.job_id] = job
+            self._order.append(job.job_id)
+            self._lock.notify_all()
+            return job
+
+    def get(self, job_id: str) -> Optional[Job]:
+        with self._lock:
+            return self._jobs.get(job_id)
+
+    def status_dict(self) -> dict:
+        with self._lock:
+            return {
+                "queued": sum(1 for j in self._jobs.values() if j.status == JobStatus.QUEUED),
+                "processing": sum(1 for j in self._jobs.values() if j.status == JobStatus.PROCESSING),
+                "max_queue": self._max_queue,
+                "max_active_per_ip": self._max_active_per_ip,
+            }
+
+    def _next_queued(self) -> Optional[Job]:
+        for jid in self._order:
+            job = self._jobs[jid]
+            if job.status == JobStatus.QUEUED:
+                return job
+        return None
+
+    def _prune_locked(self) -> None:
+        cutoff = time.time() - self._retention_seconds
+        expired = [
+            jid for jid, job in self._jobs.items()
+            if job.finished_at is not None and job.finished_at < cutoff
+        ]
+        if not expired:
+            return
+        for jid in expired:
+            self._jobs.pop(jid, None)
+        if expired:
+            expired_set = set(expired)
+            self._order = [jid for jid in self._order if jid not in expired_set]
+
+    def _expire_locked(self) -> list[Job]:
+        if self._max_queue_wait_seconds <= 0:
+            return []
+        cutoff = time.time() - self._max_queue_wait_seconds
+        expired = [
+            job for job in self._jobs.values()
+            if job.status == JobStatus.QUEUED and job.created_at < cutoff
+        ]
+        for job in expired:
+            job.status = JobStatus.FAILED
+            job.error = "Queue wait expired before inference started."
+            job.finished_at = time.time()
+        return expired
+
+    @staticmethod
+    def _cleanup(job: Job) -> None:
+        if job.cleanup:
+            try:
+                job.cleanup()
+            except Exception:
+                logger.exception("job cleanup failed for %s", job.job_id)
+
+    def _run(self) -> None:
+        while True:
+            expired: list[Job] = []
+            with self._lock:
+                if self._stop:
+                    return
+                self._prune_locked()
+                expired = self._expire_locked()
+                job = self._next_queued()
+                if job is None:
+                    self._lock.wait(timeout=1.0)
+                else:
+                    job.status = JobStatus.PROCESSING
+                    job.started_at = time.time()
+            for expired_job in expired:
+                self._cleanup(expired_job)
+            if job is None:
+                continue
+            try:
+                self._worker_fn(job)
+            except Exception:
+                logger.exception("worker crashed for job %s", job.job_id)
+                with self._lock:
+                    job.status = JobStatus.FAILED
+                    job.error = "Internal worker error."
+                    job.finished_at = time.time()
+                self._cleanup(job)
+
+
+class QueueFullError(RuntimeError):
+    pass

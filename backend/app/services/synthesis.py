@@ -1,0 +1,233 @@
+"""Real MOSS-TTS-Nano synthesis jobs.
+
+No placeholder audio is produced here. Every successful job calls the vendored
+official ONNX runtime and verifies that its output is a non-empty WAV file.
+"""
+from __future__ import annotations
+
+import logging
+import time
+from pathlib import Path
+from typing import Optional
+
+import soundfile as sf
+
+from app.config import settings
+from app.inference.model_manager import ModelManager, ModelUnavailable
+from app.services.file_store import FileStore
+from app.services.job_queue import Job, JobQueue, JobStatus
+from app.services import validation
+
+logger = logging.getLogger("freevoice.synthesis")
+
+
+class GenerationError(RuntimeError):
+    """An error whose message is safe to return to a client."""
+
+
+class SynthesisService:
+    def __init__(self, manager: ModelManager, store: FileStore) -> None:
+        self.manager = manager
+        self.store = store
+        self.queue = JobQueue(
+            max_queue=settings.max_queue,
+            max_active_per_ip=settings.max_active_per_ip,
+            worker_fn=self._run_job,
+            retention_seconds=settings.job_ttl_seconds,
+            max_queue_wait_seconds=settings.max_queue_wait_seconds,
+        )
+
+    def start(self) -> None:
+        self.queue.start()
+
+    def stop(self) -> None:
+        self.queue.stop()
+
+    def require_ready(self) -> None:
+        try:
+            self.manager.get_runtime()
+        except ModelUnavailable as exc:
+            raise GenerationError(f"Model is not ready: {exc}") from exc
+
+    def validate_voice(self, voice: str) -> None:
+        self.require_ready()
+        runtime = self.manager.get_runtime()
+        voices = runtime.list_builtin_voices()
+        if not any(str(item.get("voice")) == voice for item in voices):
+            raise GenerationError(f"Unknown built-in voice '{voice}'. Choose a voice from /voices.")
+
+    def submit_tts(self, *, text: str, language: str, voice: str, client_ip: str) -> Job:
+        language_check = validation.validate_language(language)
+        if not language_check.ok:
+            raise GenerationError(language_check.error or "Unsupported language.")
+        text_check = validation.validate_text(text)
+        if not text_check.ok:
+            raise GenerationError(text_check.error or "Invalid text.")
+        self.validate_voice(voice)
+
+        def work() -> dict:
+            return self._generate(
+                text=text,
+                language=language,
+                voice=voice,
+                reference_path=None,
+                reference_transcript="",
+            )
+
+        return self.queue.enqueue(mode="tts", client_ip=client_ip, work=work, language=language, voice=voice)
+
+    def submit_clone(
+        self,
+        *,
+        text: str,
+        language: str,
+        reference_path: Path,
+        reference_transcript: str,
+        client_ip: str,
+    ) -> Job:
+        # Protect the upload from the expiry reaper while it waits in the queue.
+        self.store.protect(reference_path)
+        queued = False
+        try:
+            language_check = validation.validate_language(language)
+            if not language_check.ok:
+                raise GenerationError(language_check.error or "Unsupported language.")
+            text_check = validation.validate_text(text)
+            if not text_check.ok:
+                raise GenerationError(text_check.error or "Invalid text.")
+            transcript_check = validation.validate_reference_transcript(reference_transcript)
+            if not transcript_check.ok:
+                raise GenerationError(transcript_check.error or "Invalid reference transcript.")
+            audio_check = validation.validate_reference_audio(str(reference_path))
+            if not audio_check.ok:
+                raise GenerationError(audio_check.error or "Invalid reference audio.")
+            self.require_ready()
+
+            def work() -> dict:
+                return self._generate(
+                    text=text,
+                    language=language,
+                    voice=None,
+                    reference_path=reference_path,
+                    reference_transcript=reference_transcript,
+                )
+
+            job = self.queue.enqueue(
+                mode="clone",
+                client_ip=client_ip,
+                work=work,
+                language=language,
+                cleanup=lambda: self.store.delete(reference_path),
+            )
+            queued = True
+            return job
+        finally:
+            if not queued:
+                # Validation, readiness, and queue failures must not leave a
+                # reference recording behind.
+                self.store.delete(reference_path)
+                self.store.release(reference_path)
+
+    def _generate(
+        self,
+        *,
+        text: str,
+        language: str,
+        voice: Optional[str],
+        reference_path: Optional[Path],
+        reference_transcript: str,
+    ) -> dict:
+        del language  # MOSS detects language from the text; no unsupported language argument is invented.
+        runtime = self.manager.get_runtime()
+        output_path = self.store.new_wav_path()
+        output_paths = {output_path}
+        self.store.protect(output_path)
+        try:
+            result = runtime.synthesize(
+                text=text,
+                voice=voice,
+                prompt_audio_path=str(reference_path) if reference_path else None,
+                output_audio_path=output_path,
+                prompt_text=reference_transcript or "",
+                streaming=False,
+                enable_wetext=settings.enable_wetext,
+                enable_normalize_tts_text=True,
+            )
+            generated_path = Path(result.get("audio_path") or output_path)
+            if generated_path != output_path:
+                # The official runtime normally honors output_audio_path. Keep
+                # the store confined to its random temporary directory.
+                if not self.store.exists(generated_path):
+                    raise GenerationError("The model did not produce an audio file.")
+                output_path = generated_path
+                output_paths.add(generated_path)
+                self.store.protect(generated_path)
+            if not output_path.is_file() or output_path.stat().st_size == 0:
+                raise GenerationError("The model returned empty audio.")
+            info = sf.info(str(output_path))
+            if int(info.frames) <= 0 or float(info.duration) <= 0:
+                raise GenerationError("The model returned an invalid audio file.")
+            self.store.register(output_path)
+            return {
+                "audio_path": str(output_path),
+                "duration_seconds": float(info.duration),
+                "sample_rate": int(info.samplerate),
+            }
+        except GenerationError:
+            for path in output_paths:
+                self.store.delete(path)
+            raise
+        except ValueError as exc:
+            for path in output_paths:
+                self.store.delete(path)
+            raise GenerationError(str(exc)) from exc
+        except FileNotFoundError as exc:
+            for path in output_paths:
+                self.store.delete(path)
+            raise GenerationError("Reference audio could not be read.") from exc
+        except Exception as exc:
+            for path in output_paths:
+                self.store.delete(path)
+            logger.exception("ONNX synthesis failed")
+            raise GenerationError("Speech generation failed. Please try again.") from exc
+        finally:
+            for path in output_paths:
+                self.store.release(path)
+            # Reference recordings are temporary and are never kept after the
+            # inference attempt, including failed attempts.
+            if reference_path is not None:
+                self.store.delete(reference_path)
+                self.store.release(reference_path)
+
+    def _run_job(self, job: Job) -> None:
+        try:
+            result = job.work()  # type: ignore[misc]
+            job.audio_path = str(result["audio_path"])
+            job.duration_seconds = float(result["duration_seconds"])
+            job.sample_rate = int(result["sample_rate"])
+            job.status = JobStatus.COMPLETED
+        except GenerationError as exc:
+            job.status = JobStatus.FAILED
+            job.error = str(exc)
+        except Exception:
+            logger.exception("Unexpected job failure")
+            job.status = JobStatus.FAILED
+            job.error = "Speech generation failed. Please try again."
+        finally:
+            job.finished_at = time.time()
+
+    def job_payload(self, job: Job) -> dict:
+        return {
+            "job_id": job.job_id,
+            "status": job.status.value,
+            "mode": job.mode,
+            "language": job.language,
+            "voice": job.voice,
+            "created_at": job.created_at,
+            "started_at": job.started_at,
+            "finished_at": job.finished_at,
+            "error": job.error,
+            "audio_url": f"/audio/{job.job_id}" if job.status == JobStatus.COMPLETED else None,
+            "duration_seconds": job.duration_seconds,
+            "sample_rate": job.sample_rate,
+        }
