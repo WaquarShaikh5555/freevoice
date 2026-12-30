@@ -18,6 +18,13 @@ from pathlib import Path
 
 import soundfile as sf
 
+# When this file is executed as ``python scripts/smoke_inference.py``, Python
+# puts ``scripts/`` on sys.path rather than the backend directory. Add the
+# backend directory explicitly so ``from app...`` works from any cwd.
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
 
 def verify_wav(path: Path) -> dict:
     info = sf.info(str(path))
