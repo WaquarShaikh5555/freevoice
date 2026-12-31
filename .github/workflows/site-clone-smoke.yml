@@ -95,7 +95,7 @@ jobs:
                   if not audio_url:
                       print("SITE_MISSING_AUDIO_URL", flush=True)
                       raise SystemExit(1)
-                  with urllib.request.urlopen(urljoin(api + "/", audio_url), timeout=60) as response:
+                  with urllib.request.urlopen(api + audio_url, timeout=60) as response:
                       wav = response.read()
                       content_type = response.headers.get("Content-Type", "")
                   if not wav.startswith(b"RIFF") or wav[8:12] != b"WAVE":
@@ -109,7 +109,7 @@ jobs:
                   if frames <= 0 or duration <= 0:
                       print("SITE_EMPTY_WAV", flush=True)
                       raise SystemExit(1)
-                  print("SITE_RESULT " + json.dumps({"job_id": job_id, "status": "completed", "audio_url": audio_url, "audio_bytes": len(wav), "content_type": content_type, "sample_rate": rate, "channels": channels, "duration_seconds": round(duration, 3)}, sort_keys=True), flush=True)
+                  print("::notice::SITE_RESULT " + json.dumps({"job_id": job_id, "status": "completed", "audio_url": audio_url, "audio_bytes": len(wav), "content_type": content_type, "sample_rate": rate, "channels": channels, "duration_seconds": round(duration, 3)}, sort_keys=True), flush=True)
                   break
               time.sleep(5)
           else:
