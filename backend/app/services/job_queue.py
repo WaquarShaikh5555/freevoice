@@ -12,7 +12,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 logger = logging.getLogger("freevoice.queue")
 
@@ -41,6 +41,43 @@ class Job:
     sample_rate: Optional[int] = None
     work: Optional[Callable[[], dict]] = field(default=None, repr=False)
     cleanup: Optional[Callable[[], None]] = field(default=None, repr=False)
+
+    # Progress is metadata, not a second source of job status. The worker and
+    # HTTP threads can read it while inference is running on the worker.
+    progress_stage: str = "queued"
+    progress_message: str = "Waiting for the CPU worker."
+    progress_percent: Optional[float] = 0.0
+    current_chunk: Optional[int] = None
+    total_chunks: Optional[int] = None
+    completed_chunks: Optional[int] = None
+    _progress_lock: Any = field(default_factory=threading.Lock, repr=False)
+
+    def update_progress(self, update: dict[str, object]) -> None:
+        """Apply a partial, runtime-supplied progress update safely."""
+        fields = {
+            "stage": "progress_stage",
+            "message": "progress_message",
+            "percent": "progress_percent",
+            "current_chunk": "current_chunk",
+            "total_chunks": "total_chunks",
+            "completed_chunks": "completed_chunks",
+        }
+        with self._progress_lock:
+            for key, value in update.items():
+                attribute = fields.get(key)
+                if attribute is not None:
+                    setattr(self, attribute, value)
+
+    def progress_payload(self) -> dict[str, object]:
+        with self._progress_lock:
+            return {
+                "stage": self.progress_stage,
+                "message": self.progress_message,
+                "percent": self.progress_percent,
+                "current_chunk": self.current_chunk,
+                "total_chunks": self.total_chunks,
+                "completed_chunks": self.completed_chunks,
+            }
 
 
 class JobQueue:
@@ -76,6 +113,11 @@ class JobQueue:
                     job.status = JobStatus.FAILED
                     job.error = "Server shutting down; the job was cancelled."
                     job.finished_at = time.time()
+                    job.update_progress({
+                        "stage": "failed",
+                        "message": "Server shutting down; the job was cancelled.",
+                        "percent": None,
+                    })
                     if job.cleanup:
                         callbacks.append(job.cleanup)
             self._lock.notify_all()
@@ -189,6 +231,11 @@ class JobQueue:
             job.status = JobStatus.FAILED
             job.error = "Queue wait expired before inference started."
             job.finished_at = time.time()
+            job.update_progress({
+                "stage": "failed",
+                "message": "Queue wait expired before inference started.",
+                "percent": None,
+            })
         return expired
 
     @staticmethod
@@ -213,6 +260,14 @@ class JobQueue:
                 else:
                     job.status = JobStatus.PROCESSING
                     job.started_at = time.time()
+                    job.update_progress({
+                        "stage": "preparing",
+                        "message": "Starting speech generation.",
+                        "percent": 0.0,
+                        "current_chunk": 0,
+                        "total_chunks": None,
+                        "completed_chunks": 0,
+                    })
             for expired_job in expired:
                 self._cleanup(expired_job)
             if job is None:
@@ -225,6 +280,11 @@ class JobQueue:
                     job.status = JobStatus.FAILED
                     job.error = "Internal worker error."
                     job.finished_at = time.time()
+                    job.update_progress({
+                        "stage": "failed",
+                        "message": "Generation failed. No audio was produced.",
+                        "percent": None,
+                    })
                 self._cleanup(job)
 
 

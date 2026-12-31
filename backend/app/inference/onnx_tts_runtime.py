@@ -16,6 +16,7 @@ from typing import Any, Sequence
 import numpy as np
 import sentencepiece as spm
 
+from app.progress import report_progress
 from .moss_tts_nano.defaults import DEFAULT_OUTPUT_DIR  # FREEVoice PATCH: package-relative import
 from .text_normalization_pipeline import WeTextProcessingManager, prepare_tts_request_texts  # FREEVoice PATCH: package-relative import
 
@@ -635,6 +636,14 @@ class OnnxTtsRuntime(OrtCpuRuntime):
         enable_normalize_tts_text: bool = True,
         seed: int | None = None,
     ) -> dict[str, Any]:
+        report_progress(
+            stage="preparing",
+            message="Preparing the text and voice reference.",
+            percent=0.0,
+            current_chunk=0,
+            total_chunks=None,
+            completed_chunks=0,
+        )
         if max_new_frames is not None:
             self.manifest["generation_defaults"]["max_new_frames"] = int(max_new_frames)
         normalized_sample_mode = _normalize_sample_mode(sample_mode, do_sample)
@@ -652,12 +661,23 @@ class OnnxTtsRuntime(OrtCpuRuntime):
         prepared_text = str(prepared_texts["text"])
         prompt_audio_codes = self.resolve_prompt_audio_codes(voice=voice, prompt_audio_path=prompt_audio_path)
         text_chunks = self.split_voice_clone_text(prepared_text, max_tokens=int(voice_clone_max_text_tokens))
+        if not text_chunks:
+            raise ValueError("Text prompt cannot be empty.")
+        total_chunks = len(text_chunks)
         all_waveforms: list[np.ndarray] = []
         all_generated_frames: list[list[int]] = []
         sample_rate = int(self.codec_meta["codec_config"]["sample_rate"])
         channels = int(self.codec_meta["codec_config"]["channels"])
         chunk_results: list[dict[str, Any]] = []
         for chunk_index, chunk_text in enumerate(text_chunks):
+            report_progress(
+                stage="synthesizing",
+                message=f"Generating speech section {chunk_index + 1} of {total_chunks}.",
+                percent=(chunk_index / total_chunks) * 100.0,
+                current_chunk=chunk_index + 1,
+                total_chunks=total_chunks,
+                completed_chunks=chunk_index,
+            )
             chunk_result = self.synthesize_single_chunk(
                 text=chunk_text,
                 prompt_audio_codes=prompt_audio_codes,
@@ -666,6 +686,15 @@ class OnnxTtsRuntime(OrtCpuRuntime):
             chunk_results.append(chunk_result)
             all_waveforms.append(np.asarray(chunk_result["waveform"], dtype=np.float32))
             all_generated_frames.extend(chunk_result["generated_frames"])
+            completed = chunk_index + 1
+            report_progress(
+                stage="synthesizing",
+                message=f"Finished speech section {completed} of {total_chunks}.",
+                percent=(completed / total_chunks) * 100.0,
+                current_chunk=completed,
+                total_chunks=total_chunks,
+                completed_chunks=completed,
+            )
             if chunk_index < len(text_chunks) - 1:
                 pause_seconds = self.estimate_voice_clone_inter_chunk_pause_seconds(chunk_text)
                 pause_samples = max(0, int(round(sample_rate * pause_seconds)))
@@ -677,7 +706,17 @@ class OnnxTtsRuntime(OrtCpuRuntime):
             if output_audio_path
             else (self.output_dir / DEFAULT_BROWSER_ONNX_OUTPUT_PATH.name).resolve()
         )
+        report_progress(
+            stage="saving",
+            message="Saving the generated audio file.",
+            percent=None,
+        )
         audio_path = _write_waveform_to_wav(resolved_output_audio_path, waveform, sample_rate)
+        report_progress(
+            stage="saving",
+            message="Verifying the generated audio file.",
+            percent=None,
+        )
         return {
             "audio_path": str(audio_path),
             "waveform": waveform,

@@ -48,6 +48,24 @@ Cloudflare Pages, Vercel, or a serverless function does not replace that backend
 
    `/health` must eventually report `model_ready: true`.
 
+### Optional Kokoro installation
+
+The default `TTS_ENGINE=moss` deployment does not need Kokoro dependencies.
+For an opt-in English built-in engine, install `requirements-kokoro.txt` (or
+`requirements-kokoro-full.txt` for full Misaki G2P), set `TTS_ENGINE=kokoro`, and
+set `KOKORO_MODEL_DIR` to a persistent verified asset directory. The default is
+`MODEL_DIR/kokoro`. The first start downloads approximately 92 MB for the
+quantized ONNX graph plus the tokenizer and 28 voice tensors, verifies their
+hashes, and then loads the CPU runtime. Pre-populating the directory avoids
+startup network access.
+
+Kokoro exposes English TTS only. Do not point its clone endpoint at a reference
+recording or expect it to clone a voice; select `TTS_ENGINE=moss` for the
+consent-protected MOSS path. Full G2P additionally requires an already-installed
+`en_core_web_sm` spaCy model; FreeVoice does not download that model at runtime.
+Review the separate Kokoro/eSpeak/phonemizer license notices in
+`docs/MODEL_LICENSES.md` before redistributing a combined deployment.
+
 ### Option B: a VM or other always-on Linux server
 
 1. Use a server with enough disk space for the approximately 763 MB of model
@@ -262,6 +280,18 @@ cd backend
 Use a recording you own or have explicit permission to clone. The reference
 transcript is passed for upstream compatibility; do not assume it affects
 cloning until that behavior is verified.
+
+For the optional Kokoro engine, run the TTS-only check instead:
+
+```bash
+TTS_ENGINE=kokoro KOKORO_MODEL_DIR="$PWD/models/kokoro" \
+  .venv/bin/python scripts/smoke_inference.py --mode tts \
+  --text "Hello from FreeVoice."
+```
+
+Then submit a job through the frontend's same-origin `/api` proxy and verify the
+WAV in the browser audio element and download link. A readable WAV or a resolved
+`audio.play()` is a technical playback check, not evidence of listening quality.
 
 ## 7. Final acceptance checklist
 

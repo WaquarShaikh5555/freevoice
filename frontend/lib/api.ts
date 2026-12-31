@@ -46,9 +46,15 @@ export type Job = {
   elapsed_seconds?: number | null;
   processing_seconds?: number | null;
   audio_bytes?: number | null;
+  progress_stage?: 'queued' | 'preparing' | 'synthesizing' | 'saving' | 'completed' | 'failed' | string;
+  progress_message?: string | null;
+  progress_percent?: number | null;
+  current_chunk?: number | null;
+  total_chunks?: number | null;
+  completed_chunks?: number | null;
 };
 export type Capabilities = {
-  model: { name: string; inference: string; state: string; ready: boolean; error?: string | null };
+  model: { name: string; inference: string; engine?: 'moss' | 'kokoro'; state: string; ready: boolean; error?: string | null };
   languages: Language[];
   language_detection: string;
   audio_formats: string[];

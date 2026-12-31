@@ -1,0 +1,10 @@
+# Optional Kokoro-82M built-in English engine (minimal eSpeak fallback).
+# Install with: pip install -r requirements-kokoro.txt
+# MOSS remains the default and does not require these packages.
+#
+# phonemizer-fork and eSpeak NG have separate GPL license terms; see
+# docs/MODEL_LICENSES.md before redistributing a combined backend.
+-r requirements.txt
+misaki==0.9.4
+espeakng-loader==0.2.4
+phonemizer-fork==3.3.2

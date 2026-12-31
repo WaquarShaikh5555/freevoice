@@ -1,5 +1,6 @@
 import type { Job } from '@/lib/api';
 import { formatBytes, formatDuration } from '@/lib/audio';
+import { ProgressBar } from './ProgressBar';
 
 function formatElapsed(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value)) return 'Waiting for update';
@@ -39,6 +40,21 @@ export function JobStats({ job, submitting = false, queueWaitLimitSeconds }: { j
     : job.queue_ahead === 0
       ? 'Next in line for the single CPU worker.'
       : `${job.queue_ahead} job${job.queue_ahead === 1 ? '' : 's'} ahead of you. Your position updates automatically.`;
+  const fallbackMessage = submitting
+    ? 'Waiting for the backend to accept your request.'
+    : job.status === 'queued'
+      ? 'Waiting for the CPU worker.'
+      : job.status === 'processing'
+        ? 'Generating speech on the CPU worker.'
+        : job.status === 'completed'
+          ? 'Audio is ready to play or download.'
+          : 'Generation failed. No audio was produced.';
+  const progressMessage = job.progress_message || fallbackMessage;
+  const rawPercent = job.status === 'completed' ? 100 : job.progress_percent;
+  const progressValue = typeof rawPercent === 'number' && Number.isFinite(rawPercent)
+    ? rawPercent
+    : null;
+  const showProgress = submitting || active || job.status === 'completed';
 
   return (
     <div
@@ -63,6 +79,8 @@ export function JobStats({ job, submitting = false, queueWaitLimitSeconds }: { j
         </span>
       </div>
 
+      {showProgress && <ProgressBar value={progressValue} label={progressMessage} testId="generation-progress" />}
+
       <dl className="mt-4 grid grid-cols-2 gap-2">
         <Stat label={job.status === 'queued' ? 'Waiting time' : 'Total elapsed'} value={formatElapsed(job.elapsed_seconds)} />
         {job.processing_seconds != null && (
@@ -77,6 +95,12 @@ export function JobStats({ job, submitting = false, queueWaitLimitSeconds }: { j
         {job.status === 'queued' && queueWaitLimitSeconds != null && (
           <Stat label="Queue wait limit" value={`${queueWaitLimitSeconds}s`} />
         )}
+        {job.total_chunks != null && (
+          <Stat
+            label="Speech sections"
+            value={`${job.completed_chunks ?? 0}/${job.total_chunks}`}
+          />
+        )}
         {job.status === 'completed' && job.audio_bytes != null && (
           <Stat label="WAV size" value={formatBytes(job.audio_bytes)} />
         )}
@@ -89,16 +113,16 @@ export function JobStats({ job, submitting = false, queueWaitLimitSeconds }: { j
       </dl>
 
       {submitting && (
-        <p className="mt-4 text-xs leading-5 text-muted">Waiting for the backend to accept the request. No job ID is assumed.</p>
+        <p className="mt-4 text-xs leading-5 text-muted">No job ID is assumed until the backend accepts the request.</p>
       )}
       {!submitting && job.status === 'queued' && (
         <p className="mt-4 text-xs leading-5 text-muted">
           {queueMessage}{queueWaitLimitSeconds != null ? ` The server marks jobs failed after ${queueWaitLimitSeconds}s waiting.` : ''}
         </p>
       )}
-      {!submitting && job.status === 'processing' && (
+      {!submitting && job.status === 'processing' && job.total_chunks == null && (
         <p className="mt-4 text-xs leading-5 text-muted">
-          Your job is using the single CPU worker. CPU time is measured by the backend; no reliable inference percentage or finish estimate is available, so none is invented.
+          The backend is working. A percentage will appear when it knows the speech sections.
         </p>
       )}
       {!submitting && job.status === 'completed' && (

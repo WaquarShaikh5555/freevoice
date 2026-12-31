@@ -13,19 +13,23 @@ Inspect `model_ready`, `model_state`, and `model_error`.
 
 ## GET /capabilities
 
-Returns:
+Returns the selected engine's metadata and capabilities:
 
-- the 20 verified language codes and display names;
-- `language_detection` (automatic from text);
+- `model.engine` is `moss` or `kokoro`, with model/inference names and readiness;
+- MOSS exposes its 20 verified language codes and `tts` + `clone` modes;
+- Kokoro exposes only `en` and `tts` mode, with 28 built-in voices;
+- `language_detection` describes text detection for MOSS or voice-selected
+  American/British English for Kokoro;
 - accepted audio extensions;
-- `tts` and `clone` modes;
 - actual built-in voices when the model is ready (`voices: []` while loading);
 - request/queue limits and `worker_count: 1`.
 
 ## GET /voices
 
-Returns the runtime manifest's actual built-in voice entries. It returns `503`
-until the model is ready. Voice names are not hardcoded by FreeVoice.
+Returns the selected runtime's actual built-in voice entries. It returns `503`
+until the model is ready. MOSS uses its official manifest; Kokoro returns its 28
+verified English preset IDs. Voice names are not silently substituted for a
+clone request.
 
 ## POST /generate/tts
 
@@ -40,7 +44,9 @@ JSON body:
 ```
 
 Use a voice returned by `/voices`; `Junhao` is only an example from the official
-manifest. Text is limited to 1,000 characters by default. The response is `202`:
+MOSS manifest. With `TTS_ENGINE=kokoro`, use an ID such as `af_heart` or
+`bf_emma`, and `language` must be `en`. Text is limited to 1,000 characters by
+default. The response is `202`:
 
 ```json
 {"job_id": "<random-id>", "status": "queued", "mode": "tts"}
@@ -63,6 +69,11 @@ clone it. It is not proof of identity and does not authorize deceptive
 impersonation. Reference duration defaults to 2–60 seconds. Invalid types,
 unreadable audio, empty text/transcript, unsupported languages, and missing
 consent are rejected.
+
+Cloning is available only with `TTS_ENGINE=moss`. With Kokoro selected, this
+endpoint returns `400` with an explanation and does not run preset-voice TTS or
+retain the uploaded reference. The frontend also hides the clone form and shows
+the MOSS requirement when Kokoro capabilities are reported.
 
 Response is `202` with the same job shape as TTS. The reference upload is deleted
 after inference or when the job is cancelled/expired.

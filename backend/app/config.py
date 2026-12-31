@@ -52,9 +52,26 @@ class Settings:
     model_dir: Path = field(default_factory=lambda: Path(_env_str("MODEL_DIR", str(BACKEND_DIR / "models"))))
     model_repo_tts: str = field(default_factory=lambda: _env_str("MODEL_REPO_TTS", "OpenMOSS-Team/MOSS-TTS-Nano-100M-ONNX"))
     model_repo_codec: str = field(default_factory=lambda: _env_str("MODEL_REPO_CODEC", "OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX"))
+    # MOSS remains the default so multilingual generation and cloning keep
+    # their existing behavior. Kokoro is an opt-in English built-in engine.
+    tts_engine: str = field(default_factory=lambda: _env_str("TTS_ENGINE", "moss").lower())
+    kokoro_model_dir: Path = field(
+        default_factory=lambda: Path(
+            _env_str(
+                "KOKORO_MODEL_DIR",
+                str(Path(_env_str("MODEL_DIR", str(BACKEND_DIR / "models"))) / "kokoro"),
+            )
+        )
+    )
     hf_token: str = field(default_factory=lambda: _env_str("HF_TOKEN", ""))
     cpu_threads: int = field(default_factory=lambda: _env_int("CPU_THREADS", 4))
     enable_wetext: bool = field(default_factory=lambda: _env_bool("ENABLE_WETEXT", False))
+    # Match the official ONNX demo by leaving the robust normalizer off unless
+    # explicitly enabled. It is Chinese-oriented and can append Chinese
+    # punctuation to English prompts when WeText is disabled.
+    enable_normalize_tts_text: bool = field(
+        default_factory=lambda: _env_bool("ENABLE_NORMALIZE_TTS_TEXT", False)
+    )
 
     # Temporary file storage.
     tmp_dir: Path = field(default_factory=lambda: Path(_env_str("TMP_DIR", str(BACKEND_DIR / "tmp"))))

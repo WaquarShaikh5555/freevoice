@@ -1,7 +1,7 @@
-"""Real MOSS-TTS-Nano synthesis jobs.
+"""Queued synthesis jobs for the selected MOSS or Kokoro runtime.
 
-No placeholder audio is produced here. Every successful job calls the vendored
-official ONNX runtime and verifies that its output is a non-empty WAV file.
+No placeholder audio is produced here. Every successful job calls the selected
+ONNX runtime and verifies that its output is a non-empty WAV file.
 """
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from typing import Optional
 import soundfile as sf
 
 from app.config import settings
+from app.progress import progress_scope, report_progress
 from app.inference.model_manager import ModelManager, ModelUnavailable
 from app.services.file_store import FileStore
 from app.services.job_queue import Job, JobQueue, JobStatus
@@ -64,6 +65,11 @@ class SynthesisService:
         if not text_check.ok:
             raise GenerationError(text_check.error or "Invalid text.")
         self.validate_voice(voice)
+        runtime = self.manager.get_runtime()
+        supported_languages = getattr(runtime, "supported_languages", None)
+        if supported_languages is not None and language not in supported_languages:
+            supported = ", ".join(sorted(supported_languages))
+            raise GenerationError(f"The selected TTS engine supports only: {supported}.")
 
         def work() -> dict:
             return self._generate(
@@ -89,6 +95,14 @@ class SynthesisService:
         self.store.protect(reference_path)
         queued = False
         try:
+            # Reject an unsupported engine before inspecting the reference so
+            # a clone request can never be interpreted as a preset-voice TTS
+            # request or hidden behind an unrelated audio validation error.
+            if getattr(self.manager, "engine", "moss") == "kokoro":
+                raise GenerationError(
+                    "Voice cloning requires TTS_ENGINE=moss. "
+                    "Kokoro provides built-in English voices only."
+                )
             language_check = validation.validate_language(language)
             if not language_check.ok:
                 raise GenerationError(language_check.error or "Unsupported language.")
@@ -102,6 +116,12 @@ class SynthesisService:
             if not audio_check.ok:
                 raise GenerationError(audio_check.error or "Invalid reference audio.")
             self.require_ready()
+            runtime = self.manager.get_runtime()
+            if getattr(runtime, "engine", "moss") != "moss":
+                raise GenerationError(
+                    "Voice cloning requires TTS_ENGINE=moss. "
+                    "Kokoro provides built-in English voices only."
+                )
 
             def work() -> dict:
                 return self._generate(
@@ -137,21 +157,48 @@ class SynthesisService:
         reference_path: Optional[Path],
         reference_transcript: str,
     ) -> dict:
-        del language  # MOSS detects language from the text; no unsupported language argument is invented.
         runtime = self.manager.get_runtime()
+        report_progress(
+            stage="preparing",
+            message=(
+                "Preparing the reference recording and target text."
+                if reference_path is not None
+                else "Preparing the text for speech."
+            ),
+            percent=0.0,
+            current_chunk=0,
+            total_chunks=None,
+            completed_chunks=0,
+        )
         output_path = self.store.new_wav_path()
         output_paths = {output_path}
         self.store.protect(output_path)
         try:
-            result = runtime.synthesize(
-                text=text,
-                voice=voice,
-                prompt_audio_path=str(reference_path) if reference_path else None,
-                output_audio_path=output_path,
-                prompt_text=reference_transcript or "",
-                streaming=False,
-                enable_wetext=settings.enable_wetext,
-                enable_normalize_tts_text=True,
+            supported_languages = getattr(runtime, "supported_languages", None)
+            if supported_languages is not None and language not in supported_languages:
+                supported = ", ".join(sorted(supported_languages))
+                raise GenerationError(f"The selected TTS engine supports only: {supported}.")
+            if reference_path is not None and getattr(runtime, "engine", "moss") != "moss":
+                raise GenerationError("The selected engine does not support voice cloning.")
+            synthesis_options = {
+                "text": text,
+                "voice": voice,
+                "prompt_audio_path": str(reference_path) if reference_path else None,
+                "output_audio_path": output_path,
+                "prompt_text": reference_transcript or "",
+                "streaming": False,
+                "enable_wetext": settings.enable_wetext,
+                "enable_normalize_tts_text": settings.enable_normalize_tts_text,
+            }
+            if getattr(runtime, "engine", "moss") == "kokoro":
+                # MOSS detects language from the text. Kokoro is English-only
+                # and uses the voice ID to select American or British G2P.
+                synthesis_options["language"] = language
+            result = runtime.synthesize(**synthesis_options)
+            report_progress(
+                stage="saving",
+                message="Saving and verifying the generated audio file.",
+                percent=None,
             )
             generated_path = Path(result.get("audio_path") or output_path)
             if generated_path != output_path:
@@ -201,7 +248,10 @@ class SynthesisService:
 
     def _run_job(self, job: Job) -> None:
         try:
-            result = job.work()  # type: ignore[misc]
+            # The runtime reports through this worker-thread-local channel.
+            # This keeps the public synthesize() signatures backward compatible.
+            with progress_scope(job.update_progress):
+                result = job.work()  # type: ignore[misc]
             job.audio_path = str(result["audio_path"])
             job.duration_seconds = float(result["duration_seconds"])
             job.sample_rate = int(result["sample_rate"])
@@ -215,10 +265,23 @@ class SynthesisService:
             job.error = "Speech generation failed. Please try again."
         finally:
             job.finished_at = time.time()
+            if job.status == JobStatus.COMPLETED:
+                job.update_progress({
+                    "stage": "completed",
+                    "message": "Audio is ready to play or download.",
+                    "percent": 100.0,
+                })
+            else:
+                job.update_progress({
+                    "stage": "failed",
+                    "message": "Generation failed. No audio was produced.",
+                    "percent": None,
+                })
 
     def job_payload(self, job: Job) -> dict:
         now = time.time()
         queue_stats = self.queue.job_stats(job.job_id)
+        progress = job.progress_payload()
         finished = job.status in (JobStatus.COMPLETED, JobStatus.FAILED)
         end = job.finished_at or now
         elapsed = max(0.0, (end if finished else now) - job.created_at)
@@ -252,4 +315,10 @@ class SynthesisService:
             "elapsed_seconds": round(elapsed, 3),
             "processing_seconds": round(processing, 3) if processing is not None else None,
             "audio_bytes": audio_bytes,
+            "progress_stage": progress["stage"],
+            "progress_message": progress["message"],
+            "progress_percent": progress["percent"],
+            "current_chunk": progress["current_chunk"],
+            "total_chunks": progress["total_chunks"],
+            "completed_chunks": progress["completed_chunks"],
         }

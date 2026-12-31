@@ -12,9 +12,10 @@ FastAPI backend (always-on CPU machine or VM)
   |
   +-- bounded single-worker queue
   |       |
-  |       +-- official MOSS-TTS-Nano ONNX runtime (loaded once)
-  |       |       +-- built-in voice prompt codes, or uploaded reference audio
-  |       +-- verified 48 kHz WAV output
+  |       +-- selected MOSS or Kokoro ONNX runtime (loaded once)
+  |       |       +-- MOSS: built-in voices or uploaded reference audio
+  |       |       +-- Kokoro: 28 English built-in voices only
+  |       +-- engine-specific WAV output (MOSS 48 kHz; Kokoro 24 kHz)
   |
   +-- temporary random filenames + expiry reaper
   v
@@ -27,22 +28,46 @@ backend is independently replaceable: its HTTP contract is documented in
 
 ## Model integration
 
-- Primary model: `OpenMOSS/MOSS-TTS-Nano`.
+`ModelManager` selects exactly one engine from `TTS_ENGINE` and constructs it
+once; generation jobs share that runtime. Startup readiness is reported by
+`/health` and `/capabilities`.
+
+### MOSS (default)
+
+- Model: `OpenMOSS/MOSS-TTS-Nano`.
 - Inference: the official `OnnxTtsRuntime` / `OrtCpuRuntime` implementation,
   vendored under `backend/app/inference/` with its Apache-2.0 notice.
 - Weights: `OpenMOSS-Team/MOSS-TTS-Nano-100M-ONNX` and
   `OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX`, downloaded on first startup
   into `MODEL_DIR`.
-- The runtime is constructed once by `ModelManager`; generation jobs share it.
-  Startup readiness is reported by `/health` and `/capabilities`.
 - The upstream reference-audio loader used `torchaudio`. FreeVoice replaces only
   that loader with `soundfile` + `scipy.signal.resample_poly`, preserving decode,
   resampling, and channel conversion. This keeps the official ONNX path free of
   a PyTorch runtime dependency. The patch is marked in the vendored file.
-- WeTextProcessing is optional and disabled by default (`ENABLE_WETEXT=false`)
-  because its `pynini` installation is platform-sensitive. The robust upstream
-  text normalizer remains available. Enabling WeTextProcessing requires a
-  separate dependency/license review.
+- MOSS provides the multilingual catalog and the consent-protected cloning path.
+
+### Kokoro (opt-in)
+
+- Model: `hexgrad/Kokoro-82M`, using the quantized ONNX graph and 28 English
+  preset voice tensors from the verified `yakhyo/kokoro-onnx` asset set.
+- `kokoro_assets.py` downloads missing assets from the pinned npm/GitHub sources
+  and verifies SHA-256 hashes before use. `KOKORO_MODEL_DIR` can point to an
+  existing verified cache; model weights are not committed.
+- `kokoro_runtime.py` uses CPU ONNX Runtime, 24 kHz mono PCM16 output, bounded
+  phoneme chunks, and American/British G2P selected by the voice ID.
+- The minimal install uses standalone Misaki eSpeak G2P. Full `misaki.en.G2P`
+  is used only when its optional dependencies and an already-installed
+  `en_core_web_sm` spaCy model are present; FreeVoice never triggers a model
+  download during loading. Full-G2P parity has not been established in the
+  authoring environment.
+- Kokoro is built-in TTS, not cloning. `/generate/clone` returns a safe `400`
+  error when it is selected; it never converts the request to a preset voice.
+
+WeTextProcessing is optional and disabled by default (`ENABLE_WETEXT=false`)
+because its `pynini` installation is platform-sensitive. The robust upstream
+text normalizer is also opt-in (`ENABLE_NORMALIZE_TTS_TEXT=false`) to match the
+official ONNX demo and avoid changing English prompts with Chinese-oriented
+cleanup. Enabling WeTextProcessing requires a separate dependency/license review.
 
 ## Queue and resource protection
 
@@ -80,7 +105,9 @@ the source used here. Hindi (`hi`) is not exposed.
 
 MOSS detects language from the input text. The language selector validates the
 requested code; it is not an invented speed, pitch, accent, or emotion control.
-The reference transcript is required and passed through the upstream normalization
+Kokoro exposes only `en`; its `af_*`/`am_*` voices select American pronunciation
+and `bf_*`/`bm_*` voices select British pronunciation. The reference transcript
+is required for MOSS cloning and passed through the upstream normalization
 API. The official ONNX request builder currently constructs its prompt from
 reference **audio codes**, not transcript tokens. FreeVoice does not claim
 transcript-conditioned alignment that the upstream ONNX runtime does not provide;

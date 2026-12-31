@@ -1,0 +1,8 @@
+# Optional full Misaki English G2P for Kokoro.
+# Install with: pip install -r requirements-kokoro-full.txt
+# The spaCy en_core_web_sm model must already be installed; FreeVoice never
+# downloads it during model loading or inference.
+# num2words is LGPL-licensed; review docs/MODEL_LICENSES.md before redistribution.
+-r requirements-kokoro.txt
+num2words>=0.5.13
+spacy>=3.7,<4

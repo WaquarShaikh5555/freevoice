@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { apiRequest, type Capabilities, type Job, type Voice } from '@/lib/api';
 import { AudioPlayer } from './AudioPlayer';
 import { JobStats } from './JobStats';
+import { ProgressBar } from './ProgressBar';
 import { ReferenceRecorder } from './ReferenceRecorder';
 
 type Mode = 'tts' | 'clone';
@@ -126,16 +127,22 @@ export function Studio({ mode }: { mode: Mode }) {
   const modelReady = Boolean(capabilities?.model.ready);
   const modelFailed = capabilities?.model.state === 'failed';
   const languages = capabilities?.languages || [];
+  const cloneAvailable = capabilities?.modes.includes('clone') ?? true;
+  const cloneUnavailable = mode === 'clone' && !cloneAvailable;
   const canGenerate = useMemo(() => {
-    if (!modelReady || working) return false;
+    if (!modelReady || working || cloneUnavailable) return false;
     if (!text.trim() || !language) return false;
     if (mode === 'tts') return Boolean(voice);
     return Boolean(reference && transcript.trim() && consent);
-  }, [modelReady, working, text, language, mode, voice, reference, transcript, consent]);
+  }, [modelReady, working, cloneUnavailable, text, language, mode, voice, reference, transcript, consent]);
 
   const generate = async () => {
     setError('');
     setStatusError('');
+    if (cloneUnavailable) {
+      setError('Voice cloning requires TTS_ENGINE=moss. Kokoro built-in voices cannot be used as a clone source.');
+      return;
+    }
     setJob(null);
     setSubmitting(true);
     try {
@@ -170,9 +177,13 @@ export function Studio({ mode }: { mode: Mode }) {
   };
 
   const title = mode === 'clone' ? 'Clone a voice. responsibly.' : 'Give your words a voice.';
+  const modelName = capabilities?.model.name || 'MOSS-TTS-Nano';
+  const isKokoro = capabilities?.model.engine === 'kokoro';
   const description = mode === 'clone'
-    ? 'Upload a reference recording or use your microphone. You control the source audio and confirm permission before generation.'
-    : 'Turn text into speech with the open MOSS-TTS-Nano model. Real CPU inference, no paid API.';
+    ? cloneUnavailable
+      ? 'Voice cloning requires the MOSS engine. Kokoro provides built-in English voices only.'
+      : 'Upload a reference recording or use your microphone. You control the source audio and confirm permission before generation.'
+    : `Turn text into speech with ${modelName}. Real CPU inference, no paid API.`;
 
   return (
     <div>
@@ -191,7 +202,7 @@ export function Studio({ mode }: { mode: Mode }) {
           <p className="mt-4 max-w-xl text-sm leading-6 text-muted sm:text-base">{description}</p>
         </div>
         <div className="flex shrink-0 items-center gap-2 text-xs text-muted">
-          <span className="rounded-full border border-line px-3 py-1.5">~100M parameters</span>
+          <span className="rounded-full border border-line px-3 py-1.5">{isKokoro ? '82M parameters' : '~100M parameters'}</span>
           <span className="rounded-full border border-line px-3 py-1.5">ONNX · CPU</span>
         </div>
       </section>
@@ -200,6 +211,13 @@ export function Studio({ mode }: { mode: Mode }) {
         <Link href="/tts" className={`rounded-lg px-4 py-2 text-sm transition ${mode === 'tts' ? 'bg-[#252b1d] text-accent' : 'text-muted hover:text-white'}`}>Text to speech</Link>
         <Link href="/clone" className={`rounded-lg px-4 py-2 text-sm transition ${mode === 'clone' ? 'bg-[#252b1d] text-accent' : 'text-muted hover:text-white'}`}>Voice cloning</Link>
       </div>
+
+      {cloneUnavailable && (
+        <div role="alert" className="mb-6 rounded-xl border border-amber-900/60 bg-amber-950/20 p-4 text-sm text-amber-100">
+          <p className="font-medium">Voice cloning is unavailable with Kokoro.</p>
+          <p className="mt-1 leading-5">Kokoro provides built-in English voices only. Set <code>TTS_ENGINE=moss</code> on the backend to use the consent-protected MOSS cloning path.</p>
+        </div>
+      )}
 
       {catalogError && (
         <div role="alert" className="mb-6 flex flex-col gap-3 rounded-xl border border-red-900/60 bg-red-950/20 p-4 text-sm text-red-200 sm:flex-row sm:items-center sm:justify-between">
@@ -223,7 +241,7 @@ export function Studio({ mode }: { mode: Mode }) {
 
       <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_370px]">
         <div className="space-y-6">
-          {mode === 'clone' && (
+          {mode === 'clone' && cloneAvailable && (
             <section className="panel p-5 sm:p-6">
               <div className="mb-5 flex items-start justify-between gap-4">
                 <div>
@@ -282,7 +300,11 @@ export function Studio({ mode }: { mode: Mode }) {
                 </div>
               )}
             </div>
-            <p className="mt-3 text-xs leading-5 text-muted">MOSS detects language from the text. The selector validates the requested language against the model card; Hindi is not supported.</p>
+            <p className="mt-3 text-xs leading-5 text-muted">
+              {isKokoro
+                ? 'Kokoro built-in voices currently support English. Use TTS_ENGINE=moss for multilingual MOSS and authorized cloning.'
+                : 'MOSS detects language from the text. The selector validates the requested language against the model card; Hindi is not supported.'}
+            </p>
             {working ? (
               <div className="mt-6 flex items-center gap-3 rounded-xl border border-line bg-panel p-4" role="status" aria-live="polite" aria-busy="true">
                 <span className="h-2 w-2 shrink-0 rounded-full bg-accent" aria-hidden="true" />
@@ -297,6 +319,13 @@ export function Studio({ mode }: { mode: Mode }) {
                   <p className="mt-1 text-xs leading-5 text-muted">
                     {job ? 'Live queue and timing stats are updating in Output.' : 'Waiting for the backend to accept your request…'}
                   </p>
+                  {!job && (
+                    <ProgressBar
+                      value={null}
+                      label={submitting ? 'Starting generation…' : 'Waiting for the CPU worker…'}
+                      testId="generation-start-progress"
+                    />
+                  )}
                 </div>
               </div>
             ) : (

@@ -61,6 +61,14 @@ class JobStatus(BaseModel):
     elapsed_seconds: float | None = None
     processing_seconds: float | None = None
     audio_bytes: int | None = None
+    # Real inference metadata. ``progress_percent`` is null when the runtime
+    # cannot provide a meaningful percentage (for example, while saving WAV).
+    progress_stage: str = "queued"
+    progress_message: str = "Waiting for the CPU worker."
+    progress_percent: float | None = 0.0
+    current_chunk: int | None = None
+    total_chunks: int | None = None
+    completed_chunks: int | None = None
 
 
 class JobCreated(JobStatus):

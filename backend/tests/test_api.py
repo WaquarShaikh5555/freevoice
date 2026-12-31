@@ -32,7 +32,7 @@ def test_health_and_capabilities_are_real_api_responses(api):
 
 
 def test_tts_job_returns_playable_wav_and_download(api):
-    client, _, _, _ = api
+    client, runtime, _, _ = api
     created = client.post("/generate/tts", json={"text": "Hello from FreeVoice", "language": "en", "voice": "TestVoice"})
     assert created.status_code == 202, created.text
     created_payload = created.json()
@@ -45,6 +45,12 @@ def test_tts_job_returns_playable_wav_and_download(api):
     assert job["queue_ahead"] is None
     assert job["elapsed_seconds"] >= 0
     assert job["processing_seconds"] >= 0
+    assert job["progress_stage"] == "completed"
+    assert job["progress_percent"] == 100.0
+    assert job["progress_message"]
+    # Match the official ONNX demo: robust normalization is opt-in, not an
+    # unconditional transformation of English prompts.
+    assert runtime.last_synthesis_kwargs["enable_normalize_tts_text"] is False
     audio = client.get(job["audio_url"])
     assert audio.status_code == 200
     assert audio.headers["content-type"].startswith("audio/wav")
@@ -86,6 +92,51 @@ def test_invalid_language_upload_and_corrupt_audio_are_rejected(api):
     assert corrupt.status_code == 400
     missing = client.post("/generate/tts", json={"text": "hello"})
     assert missing.status_code == 422
+
+
+def test_kokoro_capabilities_and_tts_routing_are_english_only(api):
+    client, runtime, _, _ = api
+    runtime.engine = "kokoro"
+    runtime.supported_languages = frozenset({"en"})
+    capabilities = client.get("/capabilities").json()
+    assert capabilities["model"]["engine"] == "kokoro"
+    assert capabilities["modes"] == ["tts"]
+    assert [item["code"] for item in capabilities["languages"]] == ["en"]
+
+    created = client.post(
+        "/generate/tts",
+        json={"text": "Hello", "language": "en", "voice": "TestVoice"},
+    )
+    assert created.status_code == 202, created.text
+    job = wait_for_job(client, created.json()["job_id"])
+    assert job["status"] == "completed", job
+    assert runtime.last_synthesis_kwargs["language"] == "en"
+
+    unsupported = client.post(
+        "/generate/tts",
+        json={"text": "Hello", "language": "de", "voice": "TestVoice"},
+    )
+    assert unsupported.status_code == 400
+
+
+def test_kokoro_clone_request_is_rejected_without_converting_to_preset(api, tmp_path):
+    client, runtime, _, _ = api
+    runtime.engine = "kokoro"
+    runtime.supported_languages = frozenset({"en"})
+    response = client.post(
+        "/generate/clone",
+        data={
+            "reference_transcript": "This is the reference.",
+            "text": "New target speech",
+            "language": "en",
+            "consent": "true",
+        },
+        files={"reference_audio": ("ref.wav", wav_bytes(), "audio/wav")},
+    )
+    assert response.status_code == 400
+    assert "TTS_ENGINE=moss" in response.json()["detail"]
+    assert runtime.last_reference_path is None
+    assert not list(tmp_path.glob("*.wav"))
 
 
 def test_unknown_job_and_audio_are_not_found(api):

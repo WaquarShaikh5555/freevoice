@@ -27,9 +27,13 @@ def wav_bytes(duration_seconds: float = 0.4, sample_rate: int = 48000) -> bytes:
 class FakeRuntime:
     """Test double only. Production code never uses this class."""
 
+    engine = "moss"
+    supported_languages = None
+
     def __init__(self) -> None:
         self.last_reference_path = None
         self.last_prompt_text = None
+        self.last_synthesis_kwargs = None
 
     def list_builtin_voices(self):
         return [{"voice": "TestVoice", "language": "en", "description": "API test voice"}]
@@ -37,6 +41,7 @@ class FakeRuntime:
     def synthesize(self, *, output_audio_path, prompt_audio_path=None, prompt_text="", **kwargs):
         self.last_reference_path = prompt_audio_path
         self.last_prompt_text = prompt_text
+        self.last_synthesis_kwargs = kwargs
         path = Path(output_audio_path)
         path.write_bytes(wav_bytes())
         return {"audio_path": str(path), "sample_rate": 48000}
@@ -58,6 +63,21 @@ class FakeManager:
     def snapshot(self):
         return {"state": "ready", "ready": True, "error": None, "loaded_at": 1.0}
 
+    @property
+    def engine(self):
+        return getattr(self.runtime, "engine", "moss")
+
+    @property
+    def model_name(self):
+        return "hexgrad/Kokoro-82M" if self.engine == "kokoro" else "OpenMOSS/MOSS-TTS-Nano"
+
+    @property
+    def runtime_name(self):
+        return "Kokoro-82M ONNX CPU" if self.engine == "kokoro" else "MOSS-TTS-Nano ONNX CPU"
+
+    def supported_languages(self):
+        return getattr(self.runtime, "supported_languages", None)
+
     def voices(self):
         return self.runtime.list_builtin_voices()
 
@@ -67,6 +87,7 @@ def api(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "tmp_dir", tmp_path)
     monkeypatch.setattr(settings, "job_ttl_seconds", 3600)
     monkeypatch.setattr(settings, "cleanup_interval_seconds", 60)
+    monkeypatch.setattr(settings, "enable_normalize_tts_text", False)
     monkeypatch.setattr(settings, "max_text_chars", 1000)
     monkeypatch.setattr(settings, "max_upload_mb", 10.0)
     monkeypatch.setattr(settings, "min_ref_seconds", 0.1)

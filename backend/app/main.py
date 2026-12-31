@@ -106,10 +106,15 @@ def health() -> HealthResponse:
         model_state=snapshot["state"],
         model_error=snapshot["error"],
         backend="fastapi",
-        runtime="MOSS-TTS-Nano ONNX CPU",
+        runtime=_manager_value("runtime_name", "MOSS-TTS-Nano ONNX CPU"),
         uptime_seconds=max(0.0, time.time() - STARTED_AT),
         queue=synthesis.queue.status_dict(),
     )
+
+
+def _manager_value(name: str, default):
+    value = getattr(manager, name, default)
+    return value() if callable(value) else value
 
 
 def _voice_info(item: dict) -> VoiceInfo:
@@ -127,18 +132,31 @@ def _voice_info(item: dict) -> VoiceInfo:
 def capabilities() -> CapabilitiesResponse:
     snapshot = manager.snapshot()
     voices = [_voice_info(item) for item in manager.voices()] if snapshot["ready"] else []
+    engine = _manager_value("engine", "moss")
+    language_codes = _manager_value("supported_languages", None)
+    if language_codes is None:
+        language_codes = list(SUPPORTED_LANGUAGES)
     return CapabilitiesResponse(
         model={
-            "name": "OpenMOSS/MOSS-TTS-Nano",
-            "inference": "official ONNX CPU runtime",
+            "name": _manager_value("model_name", "OpenMOSS/MOSS-TTS-Nano"),
+            "inference": _manager_value("runtime_name", "official ONNX CPU runtime"),
+            "engine": engine,
             "state": snapshot["state"],
             "ready": bool(snapshot["ready"]),
             "error": snapshot["error"],
         },
-        languages=[{"code": code, "name": name} for code, name in SUPPORTED_LANGUAGES.items()],
-        language_detection="automatic from text; the selector validates the requested language",
+        languages=[
+            {"code": code, "name": SUPPORTED_LANGUAGES[code]}
+            for code in language_codes
+            if code in SUPPORTED_LANGUAGES
+        ],
+        language_detection=(
+            "English only; the Kokoro voice selects American or British pronunciation"
+            if engine == "kokoro"
+            else "automatic from text; the selector validates the requested language"
+        ),
         audio_formats=sorted(validation.ALLOWED_EXTENSIONS),
-        modes=["tts", "clone"],
+        modes=["tts"] if engine == "kokoro" else ["tts", "clone"],
         voices=voices,
         limits={
             "max_text_chars": settings.max_text_chars,
