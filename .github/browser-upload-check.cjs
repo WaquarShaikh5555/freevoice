@@ -3,7 +3,7 @@ const { chromium } = require('/tmp/freevoice-browser/node_modules/playwright');
 
 (async () => {
   const source = process.env.REFERENCE_PATH || '/tmp/freevoice-large-reference.wav';
-  if (fs.statSync(source).size <= 4 * 1024 * 1024) throw new Error('Reference must be larger than 4 MiB');
+  if (fs.statSync(source).size <= 4.5 * 1024 * 1024) throw new Error('Reference must exceed the 4.5 MiB request ceiling');
   const launchOptions = {
     headless: true,
     args: ['--no-sandbox', '--disable-dev-shm-usage', '--autoplay-policy=no-user-gesture-required'],
@@ -96,7 +96,7 @@ const { chromium } = require('/tmp/freevoice-browser/node_modules/playwright');
     const downloadPath = await download.path();
     const wav = fs.readFileSync(downloadPath);
     if (wav.toString('ascii', 0, 4) !== 'RIFF' || wav.toString('ascii', 8, 12) !== 'WAVE') throw new Error('Downloaded file is not a WAV');
-    if (!upload || upload.bytes === null || upload.bytes > 4718592 || !upload.hasMp3Name || upload.hasWavName) {
+    if (!upload || upload.bytes === null || upload.bytes >= fs.statSync(source).size || upload.bytes > 4718592 || !upload.hasMp3Name || upload.hasWavName) {
       throw new Error(`Unexpected clone upload: ${JSON.stringify(upload)}`);
     }
     if (cloneResponses.includes(413)) throw new Error('The clone request still returned 413');
