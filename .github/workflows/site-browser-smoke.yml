@@ -1,0 +1,25 @@
+name: Temporary public browser smoke
+
+on:
+  push:
+    branches:
+      - arena/3ba5a4fe-freevoice
+
+jobs:
+  browser-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install temporary Chromium runner
+        run: |
+          npm install --prefix /tmp/freevoice-browser playwright@1.51.1 --no-audit --no-fund
+          /tmp/freevoice-browser/node_modules/.bin/playwright install --with-deps chromium
+      - name: Verify the public clone form, playback, and download
+        env:
+          REFERENCE_PATH: /tmp/freevoice-browser-reference.wav
+        run: |
+          git show a725a92f2ff0a32a3eeccd4ba7c74b08ba4efe57:.github/clone-reference.b64 | base64 --decode > "$REFERENCE_PATH"
+          node .github/site-browser-smoke.cjs
