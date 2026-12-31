@@ -436,6 +436,11 @@ class SupabaseCloneStore:
                 # A stale worker must never overwrite a newer claim or a
                 # terminal row written by its replacement.
                 query["claim_token"] = f"eq.{job.claim_token}"
+            else:
+                # Recovery of a legacy row also needs an ownership check. If
+                # a daemon claims it after our read, this update must affect
+                # zero rows instead of clearing the new claim unconditionally.
+                query["claim_token"] = "is.null"
             rows = self._request(
                 "PATCH",
                 f"/rest/v1/{self._table}",
@@ -444,13 +449,13 @@ class SupabaseCloneStore:
                 prefer="return=representation",
                 timeout=max(self._timeout, 60.0) if job.audio_data is not None else self._timeout,
             ) or []
-            if job.claim_token and not rows:
+            if not rows:
                 raise CloneClaimLostError("The durable clone claim was lost.")
             if job.audio_data is not None:
                 # The database now owns a durable copy; do not retain a second
                 # large bytes object in the in-memory job.
                 job.audio_data = None
-            if terminal:
+            if terminal or job._claims_reset:
                 job.claim_token = None
                 job.claim_expires_at = None
             job._claims_reset = False

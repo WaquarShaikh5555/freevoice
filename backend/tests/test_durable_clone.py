@@ -79,13 +79,13 @@ class MemoryJobStore:
     def update(self, job: Job) -> None:
         with self._lock:
             current = self.rows.get(job.job_id)
-            if job.claim_token and current is not None and current.claim_token != job.claim_token:
+            if current is None or current.claim_token != job.claim_token:
                 raise CloneClaimLostError("claim lost")
             stored = _copy_job(job)
             active = job.status in (JobStatus.QUEUED, JobStatus.PROCESSING)
             stored.reference_audio = self.references.get(job.job_id) if active else None
-            stored.claim_token = job.claim_token if active else None
-            stored.claim_expires_at = job.claim_expires_at if active else None
+            stored.claim_token = None if not active or job._claims_reset else job.claim_token
+            stored.claim_expires_at = None if not active or job._claims_reset else job.claim_expires_at
             self.rows[job.job_id] = stored
             if active:
                 self.references[job.job_id] = stored.reference_audio
@@ -94,7 +94,7 @@ class MemoryJobStore:
             if job.audio_data is not None:
                 self.audio_blobs[job.job_id] = job.audio_data
                 job.audio_data = None
-            if not active:
+            if not active or job._claims_reset:
                 job.claim_token = None
                 job.claim_expires_at = None
             job._claims_reset = False
@@ -125,9 +125,17 @@ class MemoryJobStore:
                 if job.status in (JobStatus.QUEUED, JobStatus.PROCESSING)
                 and (
                     job.status == JobStatus.QUEUED
-                    or job.claim_expires_at is not None and job.claim_expires_at <= now
-                    or job.claim_expires_at is None
-                    and (job.started_at is None or job.started_at <= now - lease_seconds)
+                    and (
+                        job.claim_token is None
+                        or job.claim_expires_at is None
+                        or job.claim_expires_at <= now
+                    )
+                    or job.status == JobStatus.PROCESSING
+                    and (
+                        job.claim_expires_at is not None and job.claim_expires_at <= now
+                        or job.claim_expires_at is None
+                        and (job.started_at is None or job.started_at <= now - lease_seconds)
+                    )
                 )
             ]
             if not candidates:

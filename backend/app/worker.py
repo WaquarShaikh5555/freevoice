@@ -48,14 +48,15 @@ def _wait_for_model(manager: ModelManager) -> bool:
             return True
         if snapshot.get("state") == "failed":
             logger.error("MOSS model load failed; retrying: %s", snapshot.get("error"))
-            manager.close()
-            if _STOP.wait(5.0):
-                return False
-            continue
+        # ModelManager.start() starts a fresh thread after a failed loader has
+        # exited. Do not merely clear its ready event: that would leave the
+        # failed state in place and prevent every subsequent retry.
         manager.start()
         if manager.wait_ready(timeout=1.0):
             logger.info("MOSS runtime is ready")
             return True
+        if _STOP.wait(5.0):
+            return False
     return False
 
 

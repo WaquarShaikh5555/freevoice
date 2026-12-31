@@ -171,8 +171,9 @@ class SynthesisService:
             job.started_at = None
             job.finished_at = None
             job.error = None
-            job.claim_token = None
-            job.claim_expires_at = None
+            # Keep the old token until the conditional recovery write
+            # succeeds. This prevents a concurrent daemon claim from being
+            # overwritten by an unconditional clear.
             job._claims_reset = True
             job.update_progress({
                 "stage": "queued",

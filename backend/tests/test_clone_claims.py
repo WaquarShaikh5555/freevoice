@@ -13,6 +13,7 @@ from app.services.file_store import FileStore
 from app.services.job_queue import Job, JobQueue, JobStatus
 from app.services.supabase_job_store import CloneClaimLostError, SupabaseCloneStore
 from app.services.synthesis import GenerationError, SynthesisService
+from app import worker as worker_module
 
 from .conftest import FakeManager, FakeRuntime, wav_bytes
 from .test_durable_clone import MemoryJobStore
@@ -155,6 +156,80 @@ def test_local_recovery_does_not_adopt_a_fresh_daemon_claim():
     assert restored.claim_token == "daemon-a"
     assert loaded == []
     assert queue._jobs == {}
+
+
+def test_model_wait_restarts_a_failed_loader(monkeypatch):
+    class RetryManager:
+        def __init__(self):
+            self.starts = 0
+
+        def snapshot(self):
+            if self.starts == 0:
+                return {"state": "failed", "ready": False, "error": "temporary"}
+            return {"state": "ready", "ready": True, "error": None}
+
+        def start(self):
+            self.starts += 1
+
+        def wait_ready(self, timeout=0.0):
+            return self.starts > 0
+
+        def close(self):
+            raise AssertionError("a failed loader must be restarted, not just closed")
+
+    monkeypatch.setattr(worker_module, "_STOP", threading.Event())
+    manager = RetryManager()
+    assert worker_module._wait_for_model(manager)
+    assert manager.starts == 1
+
+
+def test_recovery_write_preserves_claim_ownership_check():
+    store = _store()
+    job = Job(
+        job_id=uuid.uuid4().hex,
+        mode="clone",
+        client_ip="127.0.0.1",
+        created_at=time.time(),
+        status=JobStatus.QUEUED,
+        claim_token="worker-a",
+        _claims_reset=True,
+    )
+    calls = []
+
+    def request(method, path, **kwargs):
+        calls.append((method, path, kwargs))
+        return [{"id": job.job_id}]
+
+    store._request = request  # type: ignore[method-assign]
+    store.update(job)
+
+    _, _, kwargs = calls[0]
+    assert kwargs["query"]["claim_token"] == "eq.worker-a"
+    assert kwargs["payload"]["claim_token"] is None
+    assert job.claim_token is None
+    assert not job._claims_reset
+
+
+def test_unclaimed_recovery_rejects_a_concurrent_daemon_claim():
+    store = _store()
+    job = Job(
+        job_id=uuid.uuid4().hex,
+        mode="clone",
+        client_ip="127.0.0.1",
+        created_at=time.time(),
+        status=JobStatus.QUEUED,
+        _claims_reset=True,
+    )
+    calls = []
+
+    def request(method, path, **kwargs):
+        calls.append((method, path, kwargs))
+        return []
+
+    store._request = request  # type: ignore[method-assign]
+    with pytest.raises(CloneClaimLostError):
+        store.update(job)
+    assert calls[0][2]["query"]["claim_token"] == "is.null"
 
 
 def test_claimed_job_produces_durable_wav(tmp_path):
