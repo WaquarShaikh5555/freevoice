@@ -19,11 +19,11 @@ jobs:
       - name: Install temporary Chromium runner
         run: |
           if ! npm install --prefix /tmp/freevoice-browser playwright@1.51.1 --no-audit --no-fund > /tmp/freevoice-pw-npm.log 2>&1; then
-            echo "::error::Playwright npm install failed: $(tail -8 /tmp/freevoice-pw-npm.log | tr '\\r\\n' '  ' | cut -c1-900)"
+            echo "::error::Playwright npm install failed: $(tail -12 /tmp/freevoice-pw-npm.log | paste -sd' ' - | cut -c1-1800)"
             exit 1
           fi
           if ! /tmp/freevoice-browser/node_modules/.bin/playwright install chromium > /tmp/freevoice-pw-install.log 2>&1; then
-            echo "::error::Chromium install failed: $(tail -12 /tmp/freevoice-pw-install.log | tr '\\r\\n' '  ' | cut -c1-900)"
+            echo "::error::Chromium install failed: $(tail -20 /tmp/freevoice-pw-install.log | paste -sd' ' - | cut -c1-1800)"
             exit 1
           fi
       - name: Verify the public clone form, playback, and download
