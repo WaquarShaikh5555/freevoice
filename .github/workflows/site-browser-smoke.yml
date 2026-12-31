@@ -22,7 +22,7 @@ jobs:
             echo "::error::Playwright npm install failed: $(tail -8 /tmp/freevoice-pw-npm.log | tr '\\r\\n' '  ' | cut -c1-900)"
             exit 1
           fi
-          if ! /tmp/freevoice-browser/node_modules/.bin/playwright install --with-deps chromium > /tmp/freevoice-pw-install.log 2>&1; then
+          if ! /tmp/freevoice-browser/node_modules/.bin/playwright install chromium > /tmp/freevoice-pw-install.log 2>&1; then
             echo "::error::Chromium install failed: $(tail -12 /tmp/freevoice-pw-install.log | tr '\\r\\n' '  ' | cut -c1-900)"
             exit 1
           fi
