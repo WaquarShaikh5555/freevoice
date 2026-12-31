@@ -5,7 +5,7 @@ speech-quality, listening, cloning, and deployment acceptance.
 
 ## Automated checks that passed in the authoring workspace
 
-- `cd backend && .venv/bin/python -m pytest -q`: **43 passed, 1 skipped**.
+- `cd backend && .venv/bin/python -m pytest -q`: **48 passed, 1 skipped**.
   - language catalog and validation;
   - text, upload, and reference-audio validation;
   - random temporary names, active-file protection, and expiry;
@@ -18,6 +18,8 @@ speech-quality, listening, cloning, and deployment acceptance.
     reference cleanup, invalid input, and unknown IDs;
   - Kokoro English-only capabilities and TTS routing;
   - Kokoro clone rejection without conversion to a preset voice;
+  - durable clone recovery, completed-WAV fallback, interrupted-job resume, and
+    idempotent retry without a second job (in-memory repository test double);
   - phoneme chunk bounds, whitespace preservation, voice catalog, and upstream
     token/style input layout.
   HTTP tests use a clearly labelled test double in `tests/conftest.py` to exercise
@@ -100,8 +102,9 @@ FREEVOICE_REAL_KOKORO_TEST=1 .venv/bin/python -m pytest tests/test_kokoro_runtim
    network EOF, so full-G2P output was not compared. Standalone eSpeak vocabulary
    probes establish coverage only for sampled sentences, not pronunciation
    parity or quality.
-2. A newly deployed or local MOSS model load, or cloning quality for a person's
-   voice. The MOSS binary weights are not present locally and Hugging Face
+2. A newly deployed or local MOSS model load, live Supabase recovery, or
+   cloning quality for a person's voice. The durable recovery tests use test
+   doubles, not a live Supabase deployment. The MOSS binary weights are not present locally and Hugging Face
    downloads were unavailable in the sandbox. The existing public MOSS endpoint
    did produce a real cloned WAV with a synthetic reference as documented above;
    that does not establish a new MOSS deployment or approve a user's voice.

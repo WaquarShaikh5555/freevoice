@@ -95,7 +95,9 @@ Response is `202` with the same job shape as TTS. The current backend code
 supports `Idempotency-Key` retry rules, including a fingerprint of the reference
 audio and form fields; a duplicate upload is removed when the original job is
 returned. The reference upload is deleted after inference or when the job is
-cancelled/expired.
+cancelled/expired. When the optional Supabase journal is configured, the
+reference blob is also cleared at terminal state; completed WAV bytes remain
+available through `/audio/{id}` until the configured TTL.
 
 **Existing hybrid MOSS service limitation:** the current `api.eternalz.me`
 MOSS deployment is an older service and did not honor the idempotency key in
@@ -124,7 +126,12 @@ Example completed payload:
 ```
 
 Statuses are `queued`, `processing`, `completed`, and `failed`. Job metadata is
-retained only for the configured TTL.
+retained only for the configured TTL. Timing, queue, and progress fields are
+real backend values or `null`; clients must display unavailable values explicitly
+and must not invent an ETA. With durable clone storage, a completed job and its
+WAV can be recovered after a backend restart. An unknown/expired job returns
+`404`; the browser stops polling and offers a new generation rather than claiming
+the job is still running.
 
 ## GET /audio/{id}
 

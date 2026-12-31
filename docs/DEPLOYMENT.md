@@ -34,6 +34,33 @@ uses a separate MOSS backend for voice cloning:
   development or `CLONE_BACKEND_URL` for the Cloudflare Pages Function. Keep
   these as server-side settings; browser requests remain relative.
 
+### Durable clone journal
+
+The current backend supports an optional private Supabase Postgres journal for
+MOSS clone jobs. Apply `backend/supabase/migrations/20261229000000_create_freevoice_clone_jobs.sql`
+to the Supabase project, then set these **server-side** variables on the MOSS
+backend (not on the Kokoro backend or in the frontend):
+
+```text
+SUPABASE_URL=https://your-project-ref.supabase.co
+SUPABASE_SERVICE_ROLE_KEY=<service-role-secret>
+SUPABASE_JOB_TABLE=freevoice_clone_jobs
+JOB_TTL_SECONDS=3600
+```
+
+The migration enables RLS and intentionally creates no public read/write
+policies. Reference audio/transcript blobs are cleared at terminal job state;
+completed WAV blobs and job metadata expire after the configured TTL. Clone
+status, idempotency, recovery, and audio fallback are implemented in the backend
+code, but they are not live until a current MOSS deployment is configured and
+verified. Ordinary Kokoro TTS does not require these variables.
+
+Vercel container functions can scale to zero and have ephemeral `/tmp`. A MOSS
+deployment must also have its model assets available in the image or on
+persistent storage; otherwise every cold start can require another large
+download. Verify `/health`, `/capabilities`, a real synthetic clone, polling,
+restart recovery, and WAV playback before promoting the new clone route.
+
 A real clone test must use a recording you own or have explicit permission to
 clone, with its exact transcript. A successful built-in-voice TTS test does not
 verify cloning.

@@ -18,6 +18,7 @@ FastAPI backend (always-on CPU machine or VM)
   |       +-- engine-specific WAV output (MOSS 48 kHz; Kokoro 24 kHz)
   |
   +-- temporary random filenames + expiry reaper
+  +-- optional Supabase clone journal (status + temporary WAV/reference blobs)
   v
 Browser audio player / WAV download
 ```
@@ -83,6 +84,13 @@ runs. Clients poll `/jobs/{id}`. There is no fabricated percentage or finish
 time. Active inference is deliberately not run in a timeout thread that could
 continue concurrently with the next job.
 
+When `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` are configured, the MOSS
+clone path additionally writes a private durable job journal. Completed WAV
+bytes and temporary reference data survive container restart; unfinished jobs
+are reconstructed on startup. Ordinary Kokoro/TTS jobs retain the existing
+in-memory behavior. The journal is not a public database API: RLS is enabled
+with no public policies, and the service-role credential stays server-side.
+
 ## Files and privacy
 
 `FileStore` creates UUID-based names in `TMP_DIR`. Uploaded reference audio is
@@ -90,6 +98,12 @@ protected while queued/in use and deleted after the inference attempt, including
 failures. Generated WAVs are protected while being written and expire after the
 configured TTL. Finished job metadata is pruned separately. No reference audio
 is written to the repository or to permanent object storage.
+
+With the optional Supabase journal, reference bytes are retained only while a
+clone is unfinished so it can be recovered after a restart, then cleared when the
+job becomes `completed` or `failed`. Generated WAV bytes are temporary database
+blobs with the same retention TTL; expired terminal rows are pruned. These are
+not permanent voice profiles or public storage buckets.
 
 The API never returns a temporary filesystem path. It returns only a random job
 ID and `/audio/{id}`. Audio responses use inline WAV disposition so browser
