@@ -1,13 +1,16 @@
 // Browser requests must stay same-origin. Local Next.js rewrites and the
 // Cloudflare Pages Function proxy /api to the backend on the server.
 export const API_BASE = '/api';
+// Kokoro handles built-in TTS. The dedicated same-origin route is used only
+// for the MOSS cloning backend, including its job and audio endpoints.
+export const CLONE_API_BASE = '/api/moss';
 
-export function apiUrl(path: string): string {
-  return `${API_BASE}${path.startsWith('/') ? path : `/${path}`}`;
+export function apiUrl(path: string, base: string = API_BASE): string {
+  return `${base.replace(/\/$/, '')}${path.startsWith('/') ? path : `/${path}`}`;
 }
 
-export async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(apiUrl(path), {
+export async function apiRequest<T>(path: string, init?: RequestInit, base: string = API_BASE): Promise<T> {
+  const response = await fetch(apiUrl(path, base), {
     ...init,
     headers: init?.body instanceof FormData
       ? init.headers

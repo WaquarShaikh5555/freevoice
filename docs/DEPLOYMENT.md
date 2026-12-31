@@ -8,8 +8,31 @@ and run a real inference test before calling a deployment complete.
 states that creating Gradio or Docker Spaces requires a paid plan. The CPU Basic
 hardware having no hourly charge does not make creating those Spaces free.
 
-The backend must run on an **always-on CPU machine or VM**. A static frontend,
-Cloudflare Pages, Vercel, or a serverless function does not replace that backend.
+For a durable service, the backend must run on an **always-on CPU machine or
+VM**. A static frontend, Cloudflare Pages, ordinary Vercel serverless functions,
+or another serverless function does not replace that backend. Vercel Container
+Runtime can host the model, but its instances can scale down after idle and its
+filesystem is ephemeral; it is not an always-on or persistent-storage guarantee.
+
+### Current hybrid Vercel routing
+
+The current frontend deployment keeps Kokoro for ordinary built-in-voice TTS and
+uses a separate MOSS backend for voice cloning:
+
+- `/api/:path*` rewrites to `https://freevoice-api.vercel.app/:path*` (Kokoro).
+- `/api/moss/:path*` rewrites to `https://api.eternalz.me/:path*` (MOSS).
+- The clone page loads `/api/moss/capabilities`, submits to
+  `/api/moss/generate/clone`, and polls/downloads clone jobs through the same
+  prefix. Ordinary TTS continues through `/api`.
+- Both backends must be ready for their respective features. If MOSS is
+  unavailable, Kokoro TTS remains available but cloning is disabled.
+- For another provider, set `CLONE_BACKEND_INTERNAL_URL` for local Next.js
+  development or `CLONE_BACKEND_URL` for the Cloudflare Pages Function. Keep
+  these as server-side settings; browser requests remain relative.
+
+A real clone test must use a recording you own or have explicit permission to
+clone, with its exact transcript. A successful built-in-voice TTS test does not
+verify cloning.
 
 ## 1. Run the backend on your own machine or a VM
 

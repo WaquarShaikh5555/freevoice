@@ -6,6 +6,10 @@
   "outputDirectory": "out",
   "rewrites": [
     {
+      "source": "/api/moss/:path*",
+      "destination": "https://api.eternalz.me/:path*"
+    },
+    {
       "source": "/api/:path*",
       "destination": "https://freevoice-api.vercel.app/:path*"
     }

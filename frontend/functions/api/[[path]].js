@@ -9,7 +9,10 @@ export async function onRequest(context) {
     });
   }
 
-  const backendUrl = context.env.BACKEND_URL;
+  const incoming = new URL(request.url);
+  const clonePath = '/api/moss';
+  const isCloneRequest = incoming.pathname === clonePath || incoming.pathname.startsWith(`${clonePath}/`);
+  const backendUrl = isCloneRequest ? context.env.CLONE_BACKEND_URL : context.env.BACKEND_URL;
   if (!backendUrl) {
     return new Response(JSON.stringify({ detail: 'Backend proxy is not configured.' }), {
       status: 503,
@@ -24,8 +27,12 @@ export async function onRequest(context) {
     });
   }
 
-  const incoming = new URL(request.url);
-  const suffix = incoming.pathname === '/api' ? '' : incoming.pathname.slice(4);
+  let suffix;
+  if (isCloneRequest) {
+    suffix = incoming.pathname === clonePath ? '' : incoming.pathname.slice(clonePath.length);
+  } else {
+    suffix = incoming.pathname === '/api' ? '' : incoming.pathname.slice(4);
+  }
   const target = `${backendUrl.replace(/\/$/, '')}${suffix}${incoming.search}`;
   const headers = new Headers(request.headers);
   ['host', 'connection', 'content-length', 'transfer-encoding'].forEach((name) => headers.delete(name));

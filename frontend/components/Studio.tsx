@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { apiRequest, type Capabilities, type Job, type Voice } from '@/lib/api';
+import { API_BASE, CLONE_API_BASE, apiRequest, type Capabilities, type Job, type Voice } from '@/lib/api';
 import { AudioPlayer } from './AudioPlayer';
 import { JobStats } from './JobStats';
 import { ProgressBar } from './ProgressBar';
@@ -38,17 +38,18 @@ export function Studio({ mode }: { mode: Mode }) {
   const submissionSignatureRef = useRef('');
 
   const loadCatalog = useCallback(async () => {
+    const catalogBase = mode === 'clone' ? CLONE_API_BASE : API_BASE;
     try {
-      const result = await apiRequest<Capabilities>('/capabilities');
+      const result = await apiRequest<Capabilities>('/capabilities', undefined, catalogBase);
       setCapabilities(result);
       setCatalogError('');
       if (result.languages.length && !language) setLanguage(result.languages[0].code);
-      if (result.voices.length) {
+      if (mode === 'tts' && result.voices.length) {
         setVoices(result.voices);
         setVoice((current) => current || result.voices[0].voice);
-      } else if (result.model.ready) {
+      } else if (mode === 'tts' && result.model.ready) {
         try {
-          const actualVoices = await apiRequest<Voice[]>('/voices');
+          const actualVoices = await apiRequest<Voice[]>('/voices', undefined, catalogBase);
           setVoices(actualVoices);
           setVoice((current) => current || actualVoices[0]?.voice || '');
         } catch {
@@ -58,9 +59,9 @@ export function Studio({ mode }: { mode: Mode }) {
     } catch (cause) {
       setCatalogError(cause instanceof Error ? cause.message : 'The backend is unavailable.');
     }
-  }, [language]);
+  }, [language, mode]);
 
-  useEffect(() => { loadCatalog(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { loadCatalog(); }, [mode]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (capabilities?.model.ready) return;
     const timer = window.setInterval(loadCatalog, 5000);
@@ -70,6 +71,7 @@ export function Studio({ mode }: { mode: Mode }) {
   useEffect(() => {
     const jobId = job?.job_id;
     const status = job?.status;
+    const jobBase = job?.mode === 'clone' ? CLONE_API_BASE : API_BASE;
     if (!jobId || (status !== 'queued' && status !== 'processing')) return;
 
     let cancelled = false;
@@ -89,7 +91,7 @@ export function Studio({ mode }: { mode: Mode }) {
         const updated = await apiRequest<Job>(`/jobs/${jobId}`, {
           cache: 'no-store',
           signal: controller.signal,
-        });
+        }, jobBase);
         if (cancelled) return;
         terminal = updated.status === 'completed' || updated.status === 'failed';
         consecutiveErrors = 0;
@@ -128,7 +130,7 @@ export function Studio({ mode }: { mode: Mode }) {
       if (requestTimeout !== null) window.clearTimeout(requestTimeout);
       requestController?.abort();
     };
-  }, [job?.job_id, job?.status, statusRetry]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [job?.job_id, job?.status, job?.mode, statusRetry]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const working = submitting || job?.status === 'queued' || job?.status === 'processing';
   const modelReady = Boolean(capabilities?.model.ready);
@@ -147,7 +149,7 @@ export function Studio({ mode }: { mode: Mode }) {
     setError('');
     setStatusError('');
     if (cloneUnavailable) {
-      setError('Voice cloning requires TTS_ENGINE=moss. Kokoro built-in voices cannot be used as a clone source.');
+      setError('The voice-cloning backend is unavailable. Kokoro built-in voices cannot be used as a clone source.');
       return;
     }
     const signature = mode === 'tts'
@@ -191,7 +193,7 @@ export function Studio({ mode }: { mode: Mode }) {
           method: 'POST',
           headers: { 'Idempotency-Key': idempotencyKey },
           body,
-        });
+        }, CLONE_API_BASE);
       }
       setJob(created);
     } catch (cause) {
@@ -213,7 +215,7 @@ export function Studio({ mode }: { mode: Mode }) {
   const isKokoro = capabilities?.model.engine === 'kokoro';
   const description = mode === 'clone'
     ? cloneUnavailable
-      ? 'Voice cloning requires the MOSS engine. Kokoro provides built-in English voices only.'
+      ? 'The cloning backend is unavailable. Kokoro provides built-in English voices only.'
       : 'Upload a reference recording or use your microphone. You control the source audio and confirm permission before generation.'
     : `Turn text into speech with ${modelName}. Real CPU inference, no paid API.`;
 
@@ -246,8 +248,8 @@ export function Studio({ mode }: { mode: Mode }) {
 
       {cloneUnavailable && (
         <div role="alert" className="mb-6 rounded-xl border border-amber-900/60 bg-amber-950/20 p-4 text-sm text-amber-100">
-          <p className="font-medium">Voice cloning is unavailable with Kokoro.</p>
-          <p className="mt-1 leading-5">Kokoro provides built-in English voices only. Set <code>TTS_ENGINE=moss</code> on the backend to use the consent-protected MOSS cloning path.</p>
+          <p className="font-medium">Voice cloning is temporarily unavailable.</p>
+          <p className="mt-1 leading-5">Kokoro provides built-in English voices only. The dedicated cloning backend could not be reached; ordinary Kokoro TTS is still available.</p>
         </div>
       )}
 
@@ -334,7 +336,7 @@ export function Studio({ mode }: { mode: Mode }) {
             </div>
             <p className="mt-3 text-xs leading-5 text-muted">
               {isKokoro
-                ? 'Kokoro built-in voices currently support English. Use TTS_ENGINE=moss for multilingual MOSS and authorized cloning.'
+                ? 'Kokoro built-in voices currently support English. Voice cloning uses the dedicated MOSS route.'
                 : 'MOSS detects language from the text. The selector validates the requested language against the model card; Hindi is not supported.'}
             </p>
             {working ? (

@@ -1,15 +1,16 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
-import { apiUrl, type Job } from '@/lib/api';
+import { API_BASE, CLONE_API_BASE, apiUrl, type Job } from '@/lib/api';
 import { formatDuration } from '@/lib/audio';
 
 export function AudioPlayer({ job }: { job: Job }) {
   const [audioError, setAudioError] = useState(false);
   const src = useMemo(() => {
     if (!job.audio_url) return '';
-    return job.audio_url.startsWith('http') ? job.audio_url : apiUrl(job.audio_url);
-  }, [job.audio_url]);
+    if (job.audio_url.startsWith('http')) return job.audio_url;
+    return apiUrl(job.audio_url, job.mode === 'clone' ? CLONE_API_BASE : API_BASE);
+  }, [job.audio_url, job.mode]);
 
   useEffect(() => setAudioError(false), [src]);
 

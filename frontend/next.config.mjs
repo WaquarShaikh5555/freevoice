@@ -25,6 +25,10 @@ const nextConfig = {
         async rewrites() {
           return [
             {
+              source: '/api/moss/:path*',
+              destination: `${process.env.CLONE_BACKEND_INTERNAL_URL || 'https://api.eternalz.me'}/:path*`,
+            },
+            {
               source: '/api/:path*',
               destination: `${process.env.BACKEND_INTERNAL_URL || 'http://127.0.0.1:7860'}/:path*`,
             },

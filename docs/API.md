@@ -5,6 +5,16 @@ Production should use the HTTPS URL of your always-on backend or the same-origin
 Cloudflare `/api` proxy. All generation endpoints return a job ID; poll the job
 until it reaches `completed` or `failed`.
 
+The hybrid frontend deployment uses two server-side routes while keeping browser
+URLs same-origin:
+
+- `/api/*` proxies ordinary TTS, health, capabilities, and built-in voices to the
+  Kokoro backend.
+- `/api/moss/*` proxies the dedicated MOSS cloning backend. Clone submission,
+  clone-job polling, and clone-audio playback all use this prefix. Configure the
+  corresponding server-side `CLONE_BACKEND_INTERNAL_URL` or
+  `CLONE_BACKEND_URL`; do not put backend credentials in browser code.
+
 ## GET /health
 
 Returns backend uptime, queue counts, and model readiness. A `200` response can
@@ -75,8 +85,11 @@ consent are rejected.
 
 Cloning is available only with `TTS_ENGINE=moss`. With Kokoro selected, this
 endpoint returns `400` with an explanation and does not run preset-voice TTS or
-retain the uploaded reference. The frontend also hides the clone form and shows
-the MOSS requirement when Kokoro capabilities are reported.
+retain the uploaded reference. In the hybrid deployment, the clone page loads
+capabilities from `/api/moss/capabilities` and submits to
+`/api/moss/generate/clone`; it does not ask Kokoro to clone a voice. If the clone
+backend is unavailable, the clone form is disabled while ordinary Kokoro TTS
+remains available.
 
 Response is `202` with the same job shape as TTS. The same `Idempotency-Key`
 retry rules apply, including a fingerprint of the reference audio and form
