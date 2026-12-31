@@ -38,13 +38,16 @@ export function Nav() {
   return (
     <header className="sticky top-0 z-50 border-b border-line bg-[#0b0c0e]/95 backdrop-blur-sm">
       <div className="mx-auto flex h-[73px] max-w-[1440px] items-center justify-between gap-4 px-4 sm:px-6 lg:px-10">
-        <Link href="/" className="flex shrink-0 items-center gap-3" aria-label="FreeVoice home">
-          <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-accent text-[#11130d]">
+        <Link href="/" className="flex shrink-0 items-center gap-3" aria-label="FreeVoice home — Made By Waquar, An Eternalz Project">
+          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-accent text-[#11130d]">
             <svg width="21" height="21" viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <path d="M4 10v4M8 7v10M12 4v16M16 8v8M20 10v4" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
             </svg>
           </span>
-          <span className="text-lg font-semibold tracking-[-0.03em]">FreeVoice</span>
+          <span className="flex flex-col">
+            <span className="text-lg font-semibold tracking-[-0.03em]">FreeVoice</span>
+            <span className="max-w-[170px] text-[9px] leading-3 text-muted sm:max-w-none sm:text-[10px] sm:leading-4">Made By Waquar, An Eternalz Project</span>
+          </span>
           <span className="hidden rounded-md border border-line px-2 py-1 text-[10px] font-medium uppercase tracking-wider text-muted sm:inline">open studio</span>
         </Link>
         <div className="flex items-center gap-3">
