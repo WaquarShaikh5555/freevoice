@@ -70,10 +70,19 @@ and audio artifacts are ignored by Git.
   SHA-256 `f71a96fa209f5e625544e953a91086eea8a7cb599e50a18d7206c92ee9f79cc3`,
   and HTTP 206 for a 100-byte range. This verifies that MOSS clone path; it is
   not a listening-quality test or a test of a newly deployed local MOSS model.
-- The frontend is configured for hybrid routing: Kokoro remains at `/api/*`,
-  while MOSS clone capabilities, submission, job polling, and audio use the
-  same-origin `/api/moss/*` route. Both backends must be ready for their
-  respective features.
+- Production frontend deployment `dpl_EDYNyA4k45GAUhehCzkHsHpGcMKD` at commit
+  `435cef8797bdfafc67eddb0039dd4c105b2f6829` is `READY/PROMOTED`. Through
+  `https://voice.eternalz.me/api/moss`, clone job `3ea6d6bc939c4c2eb1a1565e235888ed`
+  completed as a 3.44-second, 48 kHz WAV: 660,524 bytes, HTTP 200, SHA-256
+  `a068bfb0d8979e33b572c35d611975b650dbb2a344df59733a65e919f26b76c3`, and
+  HTTP 206 for a 100-byte range. The public `/api` Kokoro route also completed
+  job `fc0b21eb553040b2ab158eeef7a208ec` as a 2.55-second, 24 kHz, 122,444-byte
+  WAV; its retry reused the job and its changed payload returned HTTP 409.
+- The existing MOSS service is an older deployment. A repeated clone key returned
+  a new job through the proxy, and a direct MOSS TTS retry with the same key also
+  returned a new job, confirming that the limitation is in that service rather
+  than header forwarding. Clone idempotency and newer progress metadata are not
+  claimed for this legacy service; Kokoro TTS retains them.
 
 Run the opt-in real-asset test explicitly when needed:
 
@@ -113,6 +122,9 @@ FREEVOICE_REAL_KOKORO_TEST=1 .venv/bin/python -m pytest tests/test_kokoro_runtim
 - [x] Browser audio element loads and `play()` resolves in headless Chromium.
 - [x] Existing public MOSS cloning backend produced a valid WAV using a synthetic
       reference (technical validation only).
+- [x] Public hybrid clone route and public Kokoro TTS route returned valid WAVs.
+- [ ] Clone idempotency and newer progress metadata are verified on a current
+      MOSS backend (the existing legacy MOSS service does not provide them).
 - [ ] A person listens to and approves representative Kokoro speech.
 - [ ] Full Misaki G2P is installed and compared against the fallback on representative text.
 - [ ] Real MOSS TTS and authorized voice cloning produce and play WAV output.

@@ -91,10 +91,19 @@ capabilities from `/api/moss/capabilities` and submits to
 backend is unavailable, the clone form is disabled while ordinary Kokoro TTS
 remains available.
 
-Response is `202` with the same job shape as TTS. The same `Idempotency-Key`
-retry rules apply, including a fingerprint of the reference audio and form
-fields. A duplicate upload is removed when the original job is returned. The
-reference upload is deleted after inference or when the job is cancelled/expired.
+Response is `202` with the same job shape as TTS. The current backend code
+supports `Idempotency-Key` retry rules, including a fingerprint of the reference
+audio and form fields; a duplicate upload is removed when the original job is
+returned. The reference upload is deleted after inference or when the job is
+cancelled/expired.
+
+**Existing hybrid MOSS service limitation:** the current `api.eternalz.me`
+MOSS deployment is an older service and did not honor the idempotency key in
+testing; a repeated clone request returned a new job. Clone retry
+deduplication and the newer progress metadata are therefore not guaranteed on
+that service. Kokoro TTS through `/api` retains the current idempotency behavior.
+A current MOSS backend deployment is needed before claiming equivalent clone
+retry behavior.
 
 ## GET /jobs/{id}
 

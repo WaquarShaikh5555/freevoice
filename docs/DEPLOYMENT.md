@@ -26,6 +26,10 @@ uses a separate MOSS backend for voice cloning:
   prefix. Ordinary TTS continues through `/api`.
 - Both backends must be ready for their respective features. If MOSS is
   unavailable, Kokoro TTS remains available but cloning is disabled.
+- The existing `api.eternalz.me` MOSS service is an older deployment. It produced
+  a valid cloned WAV in testing, but it did not honor idempotency keys; do not
+  claim clone retry deduplication or newer progress metadata until a current
+  MOSS backend is deployed. Kokoro TTS retains those behaviors.
 - For another provider, set `CLONE_BACKEND_INTERNAL_URL` for local Next.js
   development or `CLONE_BACKEND_URL` for the Cloudflare Pages Function. Keep
   these as server-side settings; browser requests remain relative.
