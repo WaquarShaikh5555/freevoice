@@ -99,13 +99,12 @@ cancelled/expired. When the optional Supabase journal is configured, the
 reference blob is also cleared at terminal state; completed WAV bytes remain
 available through `/audio/{id}` until the configured TTL.
 
-**Existing hybrid MOSS service limitation:** the current `api.eternalz.me`
-MOSS deployment is an older service and did not honor the idempotency key in
-testing; a repeated clone request returned a new job. Clone retry
-deduplication and the newer progress metadata are therefore not guaranteed on
-that service. Kokoro TTS through `/api` retains the current idempotency behavior.
-A current MOSS backend deployment is needed before claiming equivalent clone
-retry behavior.
+**MOSS backend routing:** the hybrid Vercel deployment sends `/api/moss/*` to
+`https://freevoice-clone.vercel.app`. The older `api.eternalz.me` service had
+unreliable clone idempotency and job recovery and should not be used for new
+clone retries. Verify retry behavior and progress metadata on the deployed
+MOSS route before claiming them. Kokoro TTS through `/api` retains its own
+idempotency behavior.
 
 ## GET /jobs/{id}
 
