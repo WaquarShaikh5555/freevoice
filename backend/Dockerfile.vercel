@@ -1,0 +1,36 @@
+# Vercel Container Runtime backend for FreeVoice/Kokoro.
+# The model is downloaded and hash-verified at runtime into writable /tmp.
+FROM python:3.11-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PORT=80 \
+    TTS_ENGINE=kokoro \
+    MODEL_DIR=/tmp/freevoice-models \
+    KOKORO_MODEL_DIR=/tmp/freevoice-kokoro \
+    TMP_DIR=/tmp/freevoice-tmp \
+    CORS_ORIGINS=https://voice.eternalz.me,https://freevoice-three.vercel.app \
+    CPU_THREADS=1 \
+    ENABLE_WETEXT=false \
+    ENABLE_NORMALIZE_TTS_TEXT=false
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libsndfile1 espeak-ng \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home freevoice
+
+WORKDIR /app
+COPY requirements.txt /tmp/requirements.txt
+COPY requirements-kokoro.txt /tmp/requirements-kokoro.txt
+RUN pip install --no-cache-dir -r /tmp/requirements-kokoro.txt
+COPY --chown=freevoice:freevoice app /app/app
+RUN mkdir -p /tmp/freevoice-models /tmp/freevoice-kokoro /tmp/freevoice-tmp \
+    && chown -R freevoice:freevoice /tmp
+
+USER freevoice
+EXPOSE 80
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:80/health', timeout=3)" || exit 1
+
+CMD ["sh", "-c", "python -m uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-80}"]
