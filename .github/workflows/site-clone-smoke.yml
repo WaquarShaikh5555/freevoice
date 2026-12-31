@@ -11,6 +11,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Submit and verify through the public site proxy
         env:
           API_URL: https://voice.eternalz.me/api/moss
