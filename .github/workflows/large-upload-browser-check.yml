@@ -21,27 +21,27 @@ jobs:
         run: |
           git show a725a92f2ff0a32a3eeccd4ba7c74b08ba4efe57:.github/clone-reference.b64 | base64 --decode > /tmp/freevoice-authorized-reference.wav
           python - <<'PY'
-import wave
-from pathlib import Path
-src = Path('/tmp/freevoice-authorized-reference.wav')
-out = Path('/tmp/freevoice-large-reference.wav')
-with wave.open(str(src), 'rb') as w:
-    assert w.getnchannels() == 1 and w.getsampwidth() == 2 and w.getframerate() == 24000
-    pcm = w.readframes(w.getnframes())
-samples = [int.from_bytes(pcm[i:i + 2], 'little', signed=True) for i in range(0, len(pcm), 2)]
-upsampled = []
-for sample in samples:
-    value = sample.to_bytes(2, 'little', signed=True)
-    upsampled.extend([value, value])
-frame = b''.join(value * 2 for value in upsampled)
-with wave.open(str(out), 'wb') as w:
-    w.setnchannels(2)
-    w.setsampwidth(2)
-    w.setframerate(48000)
-    w.writeframes(frame * 10)
-assert out.stat().st_size > 4 * 1024 * 1024
-print(out.stat().st_size)
-PY
+          import wave
+          from pathlib import Path
+          src = Path('/tmp/freevoice-authorized-reference.wav')
+          out = Path('/tmp/freevoice-large-reference.wav')
+          with wave.open(str(src), 'rb') as w:
+              assert w.getnchannels() == 1 and w.getsampwidth() == 2 and w.getframerate() == 24000
+              pcm = w.readframes(w.getnframes())
+          samples = [int.from_bytes(pcm[i:i + 2], 'little', signed=True) for i in range(0, len(pcm), 2)]
+          upsampled = []
+          for sample in samples:
+              value = sample.to_bytes(2, 'little', signed=True)
+              upsampled.extend([value, value])
+          frame = b''.join(value * 2 for value in upsampled)
+          with wave.open(str(out), 'wb') as w:
+              w.setnchannels(2)
+              w.setsampwidth(2)
+              w.setframerate(48000)
+              w.writeframes(frame * 10)
+          assert out.stat().st_size > 4 * 1024 * 1024
+          print(out.stat().st_size)
+          PY
       - name: Verify large upload, playback, and download
         env:
           REFERENCE_PATH: /tmp/freevoice-large-reference.wav
