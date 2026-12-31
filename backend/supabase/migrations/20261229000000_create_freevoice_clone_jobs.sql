@@ -32,6 +32,8 @@ CREATE TABLE IF NOT EXISTS public.freevoice_clone_jobs (
 );
 
 ALTER TABLE public.freevoice_clone_jobs ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.freevoice_clone_jobs FROM PUBLIC, anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.freevoice_clone_jobs TO service_role;
 
 CREATE UNIQUE INDEX IF NOT EXISTS freevoice_clone_jobs_idempotency_idx
   ON public.freevoice_clone_jobs (client_ip, idempotency_key)
