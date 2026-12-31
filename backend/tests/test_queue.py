@@ -37,6 +37,24 @@ def test_queue_is_bounded_and_single_worker():
     queue.stop()
 
 
+def test_job_stats_report_real_fifo_position():
+    queue = JobQueue(max_queue=5, max_active_per_ip=10, worker_fn=lambda job: None)
+    first = queue.enqueue(mode="tts", client_ip="one", work=lambda: {})
+    second = queue.enqueue(mode="tts", client_ip="two", work=lambda: {})
+    third = queue.enqueue(mode="tts", client_ip="three", work=lambda: {})
+    first.status = JobStatus.PROCESSING
+    first.started_at = time.time()
+
+    assert queue.job_stats(first.job_id) == {"queue_position": None, "queue_ahead": 0}
+    assert queue.job_stats(second.job_id) == {"queue_position": 2, "queue_ahead": 1}
+    assert queue.job_stats(third.job_id) == {"queue_position": 3, "queue_ahead": 2}
+
+    first.status = JobStatus.COMPLETED
+    first.finished_at = time.time()
+    assert queue.job_stats(second.job_id) == {"queue_position": 1, "queue_ahead": 0}
+    queue.stop()
+
+
 def test_queue_wait_expiry_cleans_up_reference():
     cleaned = threading.Event()
     queue = JobQueue(

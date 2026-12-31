@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { apiRequest, type Capabilities, type Job, type Voice } from '@/lib/api';
 import { AudioPlayer } from './AudioPlayer';
+import { JobStats } from './JobStats';
 import { ReferenceRecorder } from './ReferenceRecorder';
 
 type Mode = 'tts' | 'clone';
@@ -177,6 +178,14 @@ export function Studio({ mode }: { mode: Mode }) {
     <div>
       <section className="mb-8 flex flex-col justify-between gap-6 lg:flex-row lg:items-end">
         <div className="max-w-2xl">
+          <a
+            href="https://voice.eternalz.me/"
+            target="_blank"
+            rel="noreferrer"
+            className="mb-3 block w-fit text-xs text-muted transition hover:text-white"
+          >
+            By <span className="font-semibold text-accent underline underline-offset-4">Waquar</span>, An <span className="font-semibold text-accent underline underline-offset-4">Eternalz</span> Project
+          </a>
           <p className="eyebrow mb-3">FreeVoice / {mode === 'clone' ? 'Voice cloning' : 'Studio'}</p>
           <h1 className="text-4xl font-semibold tracking-[-0.055em] text-white sm:text-5xl lg:text-6xl">{title}</h1>
           <p className="mt-4 max-w-xl text-sm leading-6 text-muted sm:text-base">{description}</p>
@@ -274,18 +283,28 @@ export function Studio({ mode }: { mode: Mode }) {
               )}
             </div>
             <p className="mt-3 text-xs leading-5 text-muted">MOSS detects language from the text. The selector validates the requested language against the model card; Hindi is not supported.</p>
-            <button type="button" className="btn-primary mt-6 w-full sm:w-auto" disabled={!canGenerate} onClick={generate}>
-              {submitting
-                ? 'Starting…'
-                : job?.status === 'queued'
-                  ? 'Queued…'
-                  : job?.status === 'processing'
-                    ? 'Generating…'
-                    : mode === 'clone'
-                      ? 'Clone voice & generate'
-                      : 'Generate speech'}
-              {!working && <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12h14m-5-5 5 5-5 5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg>}
-            </button>
+            {working ? (
+              <div className="mt-6 flex items-center gap-3 rounded-xl border border-line bg-panel p-4" role="status" aria-live="polite" aria-busy="true">
+                <span className="h-2 w-2 shrink-0 rounded-full bg-accent" aria-hidden="true" />
+                <div>
+                  <p className="text-sm font-semibold text-white">
+                    {submitting
+                      ? 'Starting generation…'
+                      : job?.status === 'queued'
+                        ? `Queued${job?.queue_position ? ` · position #${job.queue_position}` : ''}`
+                        : 'Processing on CPU'}
+                  </p>
+                  <p className="mt-1 text-xs leading-5 text-muted">
+                    {job ? 'Live queue and timing stats are updating in Output.' : 'Waiting for the backend to accept your request…'}
+                  </p>
+                </div>
+              </div>
+            ) : (
+              <button type="button" className="btn-primary mt-6 w-full sm:w-auto" disabled={!canGenerate} onClick={generate}>
+                {mode === 'clone' ? 'Clone voice & generate' : 'Generate speech'}
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12h14m-5-5 5 5-5 5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg>
+              </button>
+            )}
           </section>
         </div>
 
@@ -295,6 +314,11 @@ export function Studio({ mode }: { mode: Mode }) {
               <h2 className="text-lg font-semibold tracking-tight">Output</h2>
               <span className="text-[10px] uppercase tracking-[0.16em] text-muted">WAV</span>
             </div>
+            {job && (
+              <div className="mb-4">
+                <JobStats job={job} submitting={submitting} queueWaitLimitSeconds={capabilities?.limits.max_queue_wait_seconds} />
+              </div>
+            )}
             {job?.status === 'completed' ? (
               <AudioPlayer job={job} />
             ) : job?.status === 'failed' ? (
@@ -305,22 +329,18 @@ export function Studio({ mode }: { mode: Mode }) {
                   Try again
                 </button>
               </div>
-            ) : working ? (
+            ) : !job && working ? (
               <div role="status" aria-live="polite" className="rounded-xl border border-line bg-[#0d0f11] p-5">
-                <div className="mb-4 flex items-center gap-3">
-                  <span className="h-3 w-3 animate-pulse rounded-full bg-accent" />
-                  <p className="text-sm font-medium capitalize">{submitting ? 'Starting generation' : job?.status === 'queued' ? 'Waiting in queue' : 'Processing on CPU'}</p>
-                </div>
-                <p className="text-xs leading-5 text-muted">{submitting ? 'Waiting for the backend to accept your request…' : 'One inference worker is active. Keep this page open; there is no fake progress or estimated finish time.'}</p>
-                <div className="mt-4 h-1 overflow-hidden rounded-full bg-line"><div className="h-full w-1/3 animate-pulse rounded-full bg-accent" /></div>
+                <p className="text-sm font-medium text-white">Starting generation…</p>
+                <p className="mt-2 text-xs leading-5 text-muted">Waiting for the backend to accept your request. Live stats will appear here.</p>
               </div>
-            ) : (
+            ) : !job ? (
               <div className="flex min-h-48 flex-col items-center justify-center rounded-xl border border-dashed border-[#343a40] px-5 text-center">
                 <svg width="30" height="30" viewBox="0 0 24 24" fill="none" aria-hidden="true" className="mb-4 text-[#687079]"><path d="M4 10v4M8 7v10M12 4v16M16 8v8M20 10v4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" /></svg>
                 <p className="text-sm font-medium text-[#c5cbd0]">Nothing generated yet</p>
-                <p className="mt-2 text-xs leading-5 text-muted">Your preview and WAV download will appear here after a successful generation.</p>
+                <p className="mt-2 text-xs leading-5 text-muted">Your preview, real job stats, and WAV download will appear here after a successful generation.</p>
               </div>
-            )}
+            ) : null}
             {statusError && (
               <div role="alert" className="mt-4 rounded-lg border border-amber-900/60 bg-amber-950/20 p-3 text-xs text-amber-100">
                 <p>{statusError}</p>

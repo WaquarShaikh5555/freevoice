@@ -174,7 +174,7 @@ def generate_tts(body: TtsRequest, request: Request):
         raise _as_http_error(exc) from exc
     except QueueFullError as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
-    return {"job_id": job.job_id, "status": job.status.value, "mode": job.mode}
+    return synthesis.job_payload(job)
 
 
 @app.post("/generate/clone", status_code=202, response_model=JobCreated)
@@ -220,7 +220,7 @@ async def generate_clone(
     except Exception:
         store.delete(reference_path)
         raise
-    return {"job_id": job.job_id, "status": job.status.value, "mode": job.mode}
+    return synthesis.job_payload(job)
 
 
 @app.get("/jobs/{job_id}", response_model=JobStatus)

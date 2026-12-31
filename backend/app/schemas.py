@@ -41,12 +41,6 @@ class TtsRequest(BaseModel):
     language: str = Field(..., min_length=2, max_length=5)
 
 
-class JobCreated(BaseModel):
-    job_id: str
-    status: str
-    mode: str
-
-
 class JobStatus(BaseModel):
     job_id: str
     status: str
@@ -60,6 +54,17 @@ class JobStatus(BaseModel):
     audio_url: str | None = None
     duration_seconds: float | None = None
     sample_rate: int | None = None
+    # Queue metadata is measured by the server. Position is the active FIFO
+    # position; queue_ahead includes the job currently using the worker.
+    queue_position: int | None = None
+    queue_ahead: int | None = None
+    elapsed_seconds: float | None = None
+    processing_seconds: float | None = None
+    audio_bytes: int | None = None
+
+
+class JobCreated(JobStatus):
+    """Creation responses now include the same real job metadata as polls."""
 
 
 class VoiceInfo(BaseModel):

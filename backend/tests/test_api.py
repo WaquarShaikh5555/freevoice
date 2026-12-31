@@ -35,11 +35,20 @@ def test_tts_job_returns_playable_wav_and_download(api):
     client, _, _, _ = api
     created = client.post("/generate/tts", json={"text": "Hello from FreeVoice", "language": "en", "voice": "TestVoice"})
     assert created.status_code == 202, created.text
-    job = wait_for_job(client, created.json()["job_id"])
+    created_payload = created.json()
+    assert created_payload["mode"] == "tts"
+    assert created_payload["created_at"] > 0
+    assert created_payload["elapsed_seconds"] >= 0
+    job = wait_for_job(client, created_payload["job_id"])
     assert job["status"] == "completed", job
+    assert job["queue_position"] is None
+    assert job["queue_ahead"] is None
+    assert job["elapsed_seconds"] >= 0
+    assert job["processing_seconds"] >= 0
     audio = client.get(job["audio_url"])
     assert audio.status_code == 200
     assert audio.headers["content-type"].startswith("audio/wav")
+    assert job["audio_bytes"] == len(audio.content)
     info = sf.info(io.BytesIO(audio.content))
     assert info.samplerate == 48000
     assert info.duration > 0
@@ -54,8 +63,12 @@ def test_clone_validates_consent_transcript_and_removes_reference(api):
     assert empty_transcript.status_code == 400
     created = client.post("/generate/clone", data=base, files={"reference_audio": ("ref.wav", wav_bytes(), "audio/wav")})
     assert created.status_code == 202, created.text
+    assert created.json()["mode"] == "clone"
     job = wait_for_job(client, created.json()["job_id"])
     assert job["status"] == "completed", job
+    assert job["mode"] == "clone"
+    assert job["voice"] is None
+    assert job["audio_bytes"] > 0
     assert runtime.last_prompt_text == "This is the reference."
     assert runtime.last_reference_path
     from pathlib import Path

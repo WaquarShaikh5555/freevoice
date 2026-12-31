@@ -124,6 +124,29 @@ class JobQueue:
         with self._lock:
             return self._jobs.get(job_id)
 
+    def job_stats(self, job_id: str) -> dict:
+        """Return real FIFO metadata for one job without exposing client IPs.
+
+        ``queue_position`` is the 1-based active FIFO position, including the
+        processing job. ``queue_ahead`` includes that processing job and any
+        earlier queued jobs, so it describes how many jobs must finish before
+        this one starts. Terminal jobs have no queue position or jobs ahead.
+        """
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None or job.status not in (JobStatus.QUEUED, JobStatus.PROCESSING):
+                return {"queue_position": None, "queue_ahead": None}
+
+            ahead = 0
+            for queued_id in self._order:
+                if queued_id == job_id:
+                    break
+                candidate = self._jobs[queued_id]
+                if candidate.status in (JobStatus.QUEUED, JobStatus.PROCESSING):
+                    ahead += 1
+            position = ahead + 1 if job.status == JobStatus.QUEUED else None
+            return {"queue_position": position, "queue_ahead": ahead}
+
     def status_dict(self) -> dict:
         with self._lock:
             return {

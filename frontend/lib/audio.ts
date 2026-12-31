@@ -51,6 +51,12 @@ export function formatBytes(bytes: number): string {
 }
 
 export function formatDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '0:00';
+  if (seconds < 10) {
+    const whole = Math.floor(seconds);
+    const tenths = Math.floor((seconds - whole) * 10);
+    return `0:${String(whole).padStart(2, '0')}.${tenths}`;
+  }
   const whole = Math.max(0, Math.round(seconds));
   return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, '0')}`;
 }

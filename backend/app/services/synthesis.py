@@ -217,6 +217,23 @@ class SynthesisService:
             job.finished_at = time.time()
 
     def job_payload(self, job: Job) -> dict:
+        now = time.time()
+        queue_stats = self.queue.job_stats(job.job_id)
+        finished = job.status in (JobStatus.COMPLETED, JobStatus.FAILED)
+        end = job.finished_at or now
+        elapsed = max(0.0, (end if finished else now) - job.created_at)
+        processing = None
+        if job.started_at is not None and (finished or job.status == JobStatus.PROCESSING):
+            processing = max(0.0, end - job.started_at) if finished else max(0.0, now - job.started_at)
+
+        audio_bytes = None
+        if job.status == JobStatus.COMPLETED and job.audio_path:
+            try:
+                audio_bytes = Path(job.audio_path).stat().st_size
+            except OSError:
+                # The expiry reaper may remove an old completed job's file.
+                pass
+
         return {
             "job_id": job.job_id,
             "status": job.status.value,
@@ -230,4 +247,9 @@ class SynthesisService:
             "audio_url": f"/audio/{job.job_id}" if job.status == JobStatus.COMPLETED else None,
             "duration_seconds": job.duration_seconds,
             "sample_rate": job.sample_rate,
+            "queue_position": queue_stats.get("queue_position"),
+            "queue_ahead": queue_stats.get("queue_ahead"),
+            "elapsed_seconds": round(elapsed, 3),
+            "processing_seconds": round(processing, 3) if processing is not None else None,
+            "audio_bytes": audio_bytes,
         }

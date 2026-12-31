@@ -34,10 +34,18 @@ export type Job = {
   mode: 'tts' | 'clone';
   language?: string | null;
   voice?: string | null;
+  created_at?: number;
+  started_at?: number | null;
+  finished_at?: number | null;
   error?: string | null;
   audio_url?: string | null;
   duration_seconds?: number | null;
   sample_rate?: number | null;
+  queue_position?: number | null;
+  queue_ahead?: number | null;
+  elapsed_seconds?: number | null;
+  processing_seconds?: number | null;
+  audio_bytes?: number | null;
 };
 export type Capabilities = {
   model: { name: string; inference: string; state: string; ready: boolean; error?: string | null };
