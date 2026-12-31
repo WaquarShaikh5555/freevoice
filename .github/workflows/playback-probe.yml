@@ -96,10 +96,32 @@ jobs:
           )
           print(json.dumps(report, sort_keys=True), flush=True)
           PY
+      - name: Create an MP3 fallback for browser playback
+        env:
+          AUDIO_URL: https://freevoice-clone.vercel.app/audio/b8269dd7316e4e098a351fd9bbca9d55
+        run: |
+          python - <<'PY'
+          import os
+          import urllib.request
+          from pathlib import Path
+
+          with urllib.request.urlopen(os.environ["AUDIO_URL"], timeout=60) as response:
+              data = response.read()
+          if not data.startswith(b"RIFF") or data[8:12] != b"WAVE":
+              raise SystemExit("Audio response is not a valid WAV")
+          Path("/tmp/freevoice-playback-probe.wav").write_bytes(data)
+          PY
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg
+          fi
+          ffmpeg -hide_banner -loglevel error -y \
+            -i /tmp/freevoice-playback-probe.wav \
+            -codec:a libmp3lame -b:a 128k .github/playback-probe.mp3
       - name: Record the probe report
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add .github/playback-report.json
+          git add .github/playback-report.json .github/playback-probe.mp3
           git commit -m "Record playback probe"
           git push
