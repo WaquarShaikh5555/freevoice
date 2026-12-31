@@ -5,12 +5,13 @@ speech-quality, listening, cloning, and deployment acceptance.
 
 ## Automated checks that passed in the authoring workspace
 
-- `cd backend && .venv/bin/python -m pytest -q`: **38 passed, 1 skipped**.
+- `cd backend && .venv/bin/python -m pytest -q`: **43 passed, 1 skipped**.
   - language catalog and validation;
   - text, upload, and reference-audio validation;
   - random temporary names, active-file protection, and expiry;
   - torch-free reference resampling and channel conversion;
-  - bounded single-worker queue, per-client limits, and queue-wait cleanup;
+  - bounded single-worker queue, per-client limits, queue-wait cleanup, and
+    idempotent retry/conflict handling (including duplicate clone-upload cleanup);
   - public model errors do not leak filesystem paths;
   - robust text normalization is opt-in and preserves English prompts by default;
   - health/capabilities, TTS job/audio workflow, clone consent/transcript and
@@ -49,11 +50,18 @@ and audio artifacts are ignored by Git.
   PCM16, 195,644 bytes. A valid clone request was rejected with the MOSS-only
   message, and its temporary reference was removed.
 - A headless Chromium round trip through the Next.js same-origin `/api` proxy
-  loaded the Kokoro catalog, submitted a real TTS job
-  (`13546443f51c4907b5fb83a4082a358e`), and received the WAV with HTTP 206. The
-  browser audio element reported `readyState=4`, no media error, and a resolved
-  `play()` call. This is a technical browser playback check, **not** a claim that
-  a person listened to or approved the speech.
+  loaded the Kokoro catalog, submitted real TTS jobs
+  (`13546443f51c4907b5fb83a4082a358e` and `05d9dbcbee6f4e37a4e9fef1df10c0d2`),
+  and received the WAV with HTTP 206. The browser audio elements reported
+  `readyState=4`, no media error, and resolved `play()` calls. The latest run
+  showed real 0%, 50%, and 100% progress with queue, timing, section, WAV-size,
+  duration, and sample-rate statistics. This is a technical browser playback
+  check, **not** a claim that a person listened to or approved the speech.
+- A real API retry check reused the same `Idempotency-Key` and returned the same
+  completed job (`78b78531f9b04f54827cfbd9dfc16fe0`), produced a 159,644-byte
+  24 kHz WAV, returned HTTP 206 for a byte range, and returned HTTP 409 when the
+  key was reused with different text. This verifies duplicate suppression; it
+  does not establish a persistent public deployment.
 
 Run the opt-in real-asset test explicitly when needed:
 

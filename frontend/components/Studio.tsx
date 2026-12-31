@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiRequest, type Capabilities, type Job, type Voice } from '@/lib/api';
 import { AudioPlayer } from './AudioPlayer';
 import { JobStats } from './JobStats';
@@ -13,6 +13,11 @@ type Mode = 'tts' | 'clone';
 const POLL_INTERVAL_MS = 1200;
 const STATUS_REQUEST_TIMEOUT_MS = 10000;
 const STATUS_RETRY_INTERVAL_MS = 3000;
+
+function createSubmissionKey(): string {
+  const uuid = globalThis.crypto?.randomUUID?.();
+  return uuid || `freevoice-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
 
 export function Studio({ mode }: { mode: Mode }) {
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
@@ -29,6 +34,8 @@ export function Studio({ mode }: { mode: Mode }) {
   const [error, setError] = useState('');
   const [statusError, setStatusError] = useState('');
   const [statusRetry, setStatusRetry] = useState(0);
+  const submissionKeyRef = useRef<string | null>(null);
+  const submissionSignatureRef = useRef('');
 
   const loadCatalog = useCallback(async () => {
     try {
@@ -143,6 +150,26 @@ export function Studio({ mode }: { mode: Mode }) {
       setError('Voice cloning requires TTS_ENGINE=moss. Kokoro built-in voices cannot be used as a clone source.');
       return;
     }
+    const signature = mode === 'tts'
+      ? JSON.stringify({ text, language, voice })
+      : JSON.stringify({
+          text,
+          language,
+          transcript,
+          consent,
+          reference: reference
+            ? { name: reference.name, size: reference.size, lastModified: reference.lastModified }
+            : null,
+        });
+    const terminalJob = job?.status === 'completed' || job?.status === 'failed';
+    // Reuse the key after an uncertain initial response so the backend can
+    // return the accepted job. A terminal job or edited inputs start a new
+    // logical request with a fresh key.
+    if (terminalJob || !submissionKeyRef.current || submissionSignatureRef.current !== signature) {
+      submissionKeyRef.current = createSubmissionKey();
+      submissionSignatureRef.current = signature;
+    }
+    const idempotencyKey = submissionKeyRef.current!;
     setJob(null);
     setSubmitting(true);
     try {
@@ -150,6 +177,7 @@ export function Studio({ mode }: { mode: Mode }) {
       if (mode === 'tts') {
         created = await apiRequest<Job>('/generate/tts', {
           method: 'POST',
+          headers: { 'Idempotency-Key': idempotencyKey },
           body: JSON.stringify({ text, language, voice }),
         });
       } else {
@@ -159,7 +187,11 @@ export function Studio({ mode }: { mode: Mode }) {
         body.append('text', text);
         body.append('language', language);
         body.append('consent', String(consent));
-        created = await apiRequest<Job>('/generate/clone', { method: 'POST', body });
+        created = await apiRequest<Job>('/generate/clone', {
+          method: 'POST',
+          headers: { 'Idempotency-Key': idempotencyKey },
+          body,
+        });
       }
       setJob(created);
     } catch (cause) {

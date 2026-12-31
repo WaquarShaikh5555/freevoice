@@ -5,6 +5,8 @@ ONNX runtime and verifies that its output is a non-empty WAV file.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import time
 from pathlib import Path
@@ -24,6 +26,17 @@ logger = logging.getLogger("freevoice.synthesis")
 
 class GenerationError(RuntimeError):
     """An error whose message is safe to return to a client."""
+
+
+def _request_fingerprint(payload: dict) -> str:
+    """Hash the logical request without including temporary file paths."""
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 class SynthesisService:
@@ -57,7 +70,15 @@ class SynthesisService:
         if not any(str(item.get("voice")) == voice for item in voices):
             raise GenerationError(f"Unknown built-in voice '{voice}'. Choose a voice from /voices.")
 
-    def submit_tts(self, *, text: str, language: str, voice: str, client_ip: str) -> Job:
+    def submit_tts(
+        self,
+        *,
+        text: str,
+        language: str,
+        voice: str,
+        client_ip: str,
+        idempotency_key: Optional[str] = None,
+    ) -> Job:
         language_check = validation.validate_language(language)
         if not language_check.ok:
             raise GenerationError(language_check.error or "Unsupported language.")
@@ -80,7 +101,18 @@ class SynthesisService:
                 reference_transcript="",
             )
 
-        return self.queue.enqueue(mode="tts", client_ip=client_ip, work=work, language=language, voice=voice)
+        request_fingerprint = _request_fingerprint(
+            {"text": text, "language": language, "voice": voice}
+        )
+        return self.queue.enqueue(
+            mode="tts",
+            client_ip=client_ip,
+            work=work,
+            language=language,
+            voice=voice,
+            idempotency_key=idempotency_key,
+            request_fingerprint=request_fingerprint,
+        )
 
     def submit_clone(
         self,
@@ -90,6 +122,7 @@ class SynthesisService:
         reference_path: Path,
         reference_transcript: str,
         client_ip: str,
+        idempotency_key: Optional[str] = None,
     ) -> Job:
         # Protect the upload from the expiry reaper while it waits in the queue.
         self.store.protect(reference_path)
@@ -115,6 +148,18 @@ class SynthesisService:
             audio_check = validation.validate_reference_audio(str(reference_path))
             if not audio_check.ok:
                 raise GenerationError(audio_check.error or "Invalid reference audio.")
+            try:
+                reference_hash = hashlib.sha256(reference_path.read_bytes()).hexdigest()
+            except OSError as exc:
+                raise GenerationError("Reference audio could not be read.") from exc
+            request_fingerprint = _request_fingerprint(
+                {
+                    "text": text,
+                    "language": language,
+                    "reference_transcript": reference_transcript,
+                    "reference_sha256": reference_hash,
+                }
+            )
             self.require_ready()
             runtime = self.manager.get_runtime()
             if getattr(runtime, "engine", "moss") != "moss":
@@ -138,7 +183,14 @@ class SynthesisService:
                 work=work,
                 language=language,
                 cleanup=lambda: self.store.delete(reference_path),
+                idempotency_key=idempotency_key,
+                request_fingerprint=request_fingerprint,
             )
+            if job.work is not work:
+                # The queue returned an existing job for this key. The newly
+                # uploaded reference is not used by that job and must be removed.
+                self.store.delete(reference_path)
+                self.store.release(reference_path)
             queued = True
             return job
         finally:

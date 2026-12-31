@@ -5,6 +5,8 @@ import time
 
 import soundfile as sf
 
+from app.config import settings
+
 from .conftest import wav_bytes
 
 
@@ -29,6 +31,20 @@ def test_health_and_capabilities_are_real_api_responses(api):
     assert len(capabilities["languages"]) == 20
     assert capabilities["voices"][0]["voice"] == "TestVoice"
     assert capabilities["limits"]["worker_count"] == 1
+
+
+def test_cors_preflight_allows_idempotency_key(api):
+    client, _, _, _ = api
+    response = client.options(
+        "/generate/tts",
+        headers={
+            "Origin": settings.cors_origins[0],
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type, idempotency-key",
+        },
+    )
+    assert response.status_code == 200
+    assert "idempotency-key" in response.headers["access-control-allow-headers"].lower()
 
 
 def test_tts_job_returns_playable_wav_and_download(api):
@@ -143,3 +159,52 @@ def test_unknown_job_and_audio_are_not_found(api):
     client, _, _, _ = api
     assert client.get("/jobs/not-a-job").status_code == 404
     assert client.get("/audio/00000000000000000000000000000000").status_code == 404
+
+
+def test_idempotent_tts_retry_returns_same_job_and_conflict_is_safe(api):
+    client, _, _, _ = api
+    headers = {"Idempotency-Key": "retry-key-12345"}
+    payload = {"text": "Hello once", "language": "en", "voice": "TestVoice"}
+    first = client.post("/generate/tts", json=payload, headers=headers)
+    retry = client.post("/generate/tts", json=payload, headers=headers)
+    assert first.status_code == 202, first.text
+    assert retry.status_code == 202, retry.text
+    assert retry.json()["job_id"] == first.json()["job_id"]
+
+    changed = client.post(
+        "/generate/tts",
+        json={**payload, "text": "A different request"},
+        headers=headers,
+    )
+    assert changed.status_code == 409
+    assert "different request" in changed.json()["detail"]
+    assert wait_for_job(client, first.json()["job_id"])["status"] == "completed"
+
+
+def test_idempotent_clone_retry_removes_redundant_upload(api, tmp_path):
+    client, _, _, _ = api
+    headers = {"Idempotency-Key": "clone-retry-12345"}
+    data = {
+        "reference_transcript": "This is the reference.",
+        "text": "New target speech",
+        "language": "en",
+        "consent": "true",
+    }
+    first = client.post(
+        "/generate/clone",
+        data=data,
+        files={"reference_audio": ("ref.wav", wav_bytes(), "audio/wav")},
+        headers=headers,
+    )
+    assert first.status_code == 202, first.text
+    assert wait_for_job(client, first.json()["job_id"])["status"] == "completed"
+    retry = client.post(
+        "/generate/clone",
+        data=data,
+        files={"reference_audio": ("ref.wav", wav_bytes(), "audio/wav")},
+        headers=headers,
+    )
+    assert retry.status_code == 202, retry.text
+    assert retry.json()["job_id"] == first.json()["job_id"]
+    # One generated WAV remains; the duplicate reference upload is gone.
+    assert len(list(tmp_path.glob("*.wav"))) == 1

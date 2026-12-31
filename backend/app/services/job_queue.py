@@ -41,6 +41,10 @@ class Job:
     sample_rate: Optional[int] = None
     work: Optional[Callable[[], dict]] = field(default=None, repr=False)
     cleanup: Optional[Callable[[], None]] = field(default=None, repr=False)
+    # Optional client-supplied idempotency identity. It is scoped by client IP
+    # and mode by the queue, and is never exposed in public job payloads.
+    idempotency_key: Optional[str] = field(default=None, repr=False)
+    request_fingerprint: Optional[str] = field(default=None, repr=False)
 
     # Progress is metadata, not a second source of job status. The worker and
     # HTTP threads can read it while inference is running on the worker.
@@ -127,10 +131,39 @@ class JobQueue:
             except Exception:
                 logger.exception("queue cleanup failed")
 
-    def enqueue(self, *, mode: str, client_ip: str, work: Callable[[], dict], language: Optional[str] = None, voice: Optional[str] = None, cleanup: Optional[Callable[[], None]] = None) -> Job:
+    def enqueue(
+        self,
+        *,
+        mode: str,
+        client_ip: str,
+        work: Callable[[], dict],
+        language: Optional[str] = None,
+        voice: Optional[str] = None,
+        cleanup: Optional[Callable[[], None]] = None,
+        idempotency_key: Optional[str] = None,
+        request_fingerprint: Optional[str] = None,
+    ) -> Job:
         with self._lock:
             if self._stop:
                 raise QueueFullError("The server is shutting down. Please try again later.")
+
+            # Check before the active-job limit: a retry of an accepted request
+            # must return its original job even when that job is still active.
+            if idempotency_key:
+                for existing_id in self._order:
+                    existing = self._jobs[existing_id]
+                    if (
+                        existing.client_ip == client_ip
+                        and existing.mode == mode
+                        and existing.idempotency_key == idempotency_key
+                    ):
+                        if existing.request_fingerprint != request_fingerprint:
+                            raise IdempotencyConflictError(
+                                "This idempotency key was already used for a different request. "
+                                "Use a new key for a new generation."
+                            )
+                        return existing
+
             active_for_ip = sum(
                 1
                 for jid in self._order
@@ -156,6 +189,8 @@ class JobQueue:
                 voice=voice,
                 work=work,
                 cleanup=cleanup,
+                idempotency_key=idempotency_key,
+                request_fingerprint=request_fingerprint,
             )
             self._jobs[job.job_id] = job
             self._order.append(job.job_id)
@@ -290,3 +325,7 @@ class JobQueue:
 
 class QueueFullError(RuntimeError):
     pass
+
+
+class IdempotencyConflictError(RuntimeError):
+    """The same key was reused with a different request payload."""

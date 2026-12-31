@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from app.services.job_queue import JobQueue, JobStatus, QueueFullError
+from app.services.job_queue import IdempotencyConflictError, JobQueue, JobStatus, QueueFullError
 
 
 def test_queue_is_bounded_and_single_worker():
@@ -79,4 +79,33 @@ def test_per_ip_active_limit_does_not_block_other_clients():
     with pytest.raises(QueueFullError):
         queue.enqueue(mode="tts", client_ip="same", work=lambda: {})
     queue.enqueue(mode="tts", client_ip="other", work=lambda: {})
+    queue.stop()
+
+
+def test_idempotent_retry_returns_original_job_and_rejects_changed_payload():
+    queue = JobQueue(max_queue=1, max_active_per_ip=1, worker_fn=lambda job: None)
+    first = queue.enqueue(
+        mode="tts",
+        client_ip="one",
+        work=lambda: {},
+        idempotency_key="retry-key-12345",
+        request_fingerprint="first-payload",
+    )
+    retry = queue.enqueue(
+        mode="tts",
+        client_ip="one",
+        work=lambda: {},
+        idempotency_key="retry-key-12345",
+        request_fingerprint="first-payload",
+    )
+    assert retry is first
+    with pytest.raises(IdempotencyConflictError):
+        queue.enqueue(
+            mode="tts",
+            client_ip="one",
+            work=lambda: {},
+            idempotency_key="retry-key-12345",
+            request_fingerprint="different-payload",
+        )
+    assert len(queue._jobs) == 1
     queue.stop()

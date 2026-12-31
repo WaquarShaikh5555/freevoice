@@ -7,6 +7,7 @@ perform synchronous ONNX inference.
 from __future__ import annotations
 
 import logging
+import re
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -21,7 +22,7 @@ from app.inference.model_manager import ModelManager
 from app.schemas import SUPPORTED_LANGUAGES, CapabilitiesResponse, HealthResponse, JobCreated, JobStatus, TtsRequest, VoiceInfo
 from app.services import validation
 from app.services.file_store import FileStore
-from app.services.job_queue import QueueFullError
+from app.services.job_queue import IdempotencyConflictError, QueueFullError
 from app.services.synthesis import GenerationError, SynthesisService
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -52,7 +53,7 @@ app.add_middleware(
     allow_origins=settings.cors_origins,
     allow_credentials=False,
     allow_methods=["GET", "POST"],
-    allow_headers=["Content-Type"],
+    allow_headers=["Content-Type", "Idempotency-Key"],
 )
 
 
@@ -77,6 +78,19 @@ def _client_ip(request: Request) -> str:
     # Do not trust forwarding headers by default; deployments can put a trusted
     # proxy in front of the service if per-IP accounting needs proxy addresses.
     return request.client.host if request.client else "unknown"
+
+
+def _idempotency_key(request: Request) -> str | None:
+    value = request.headers.get("Idempotency-Key")
+    if value is None:
+        return None
+    value = value.strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", value):
+        raise HTTPException(
+            status_code=400,
+            detail="Idempotency-Key must contain 8–128 letters, numbers, underscores, or hyphens.",
+        )
+    return value
 
 
 def _as_http_error(exc: GenerationError) -> HTTPException:
@@ -187,9 +201,12 @@ def generate_tts(body: TtsRequest, request: Request):
             language=body.language,
             voice=body.voice,
             client_ip=_client_ip(request),
+            idempotency_key=_idempotency_key(request),
         )
     except GenerationError as exc:
         raise _as_http_error(exc) from exc
+    except IdempotencyConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except QueueFullError as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
     return synthesis.job_payload(job)
@@ -228,10 +245,14 @@ async def generate_clone(
             reference_path=reference_path,
             reference_transcript=reference_transcript,
             client_ip=_client_ip(request),
+            idempotency_key=_idempotency_key(request),
         )
     except GenerationError as exc:
         store.delete(reference_path)
         raise _as_http_error(exc) from exc
+    except IdempotencyConflictError as exc:
+        store.delete(reference_path)
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except QueueFullError as exc:
         store.delete(reference_path)
         raise HTTPException(status_code=429, detail=str(exc)) from exc

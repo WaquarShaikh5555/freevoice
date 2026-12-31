@@ -46,7 +46,10 @@ JSON body:
 Use a voice returned by `/voices`; `Junhao` is only an example from the official
 MOSS manifest. With `TTS_ENGINE=kokoro`, use an ID such as `af_heart` or
 `bf_emma`, and `language` must be `en`. Text is limited to 1,000 characters by
-default. The response is `202`:
+default. The browser sends an `Idempotency-Key` header (8–128 letters, numbers,
+underscores, or hyphens). Repeating the same key and logical request returns the
+original job instead of creating a duplicate; reusing it with a different
+payload returns `409`. The response is `202`:
 
 ```json
 {"job_id": "<random-id>", "status": "queued", "mode": "tts"}
@@ -75,8 +78,10 @@ endpoint returns `400` with an explanation and does not run preset-voice TTS or
 retain the uploaded reference. The frontend also hides the clone form and shows
 the MOSS requirement when Kokoro capabilities are reported.
 
-Response is `202` with the same job shape as TTS. The reference upload is deleted
-after inference or when the job is cancelled/expired.
+Response is `202` with the same job shape as TTS. The same `Idempotency-Key`
+retry rules apply, including a fingerprint of the reference audio and form
+fields. A duplicate upload is removed when the original job is returned. The
+reference upload is deleted after inference or when the job is cancelled/expired.
 
 ## GET /jobs/{id}
 
@@ -108,6 +113,7 @@ not-yet-ready, and expired audio IDs return `404`; no filesystem path is exposed
 
 - `400`: validation, consent, unknown voice, or generation error with a safe message.
 - `422`: malformed/missing request schema fields.
+- `409`: an idempotency key was reused with a different request payload.
 - `429`: bounded queue or per-client active-job limit reached.
 - `503`: model is still loading, failed to download, or unavailable.
 - `413`: multipart request exceeds the configured upload ceiling.
