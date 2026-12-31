@@ -19,6 +19,24 @@ def test_public_model_error_does_not_leak_filesystem_paths(monkeypatch):
     assert "missing" in manager.error
 
 
+def test_public_model_error_includes_only_safe_exception_type(monkeypatch):
+    manager = ModelManager()
+    monkeypatch.setattr(manager, "_assets_present", lambda: True)
+
+    def incompatible_dependency():
+        raise TypeError("unexpected keyword argument at /private/path")
+
+    monkeypatch.setattr(manager, "_ensure_assets", incompatible_dependency)
+    manager._load()
+    assert manager.state == "failed"
+    assert manager.error == (
+        "The official ONNX model could not be loaded (TypeError). "
+        "See the backend logs for details."
+    )
+    assert "/private/path" not in manager.error
+    assert "unexpected keyword" not in manager.error
+
+
 def test_kokoro_dependency_error_has_actionable_safe_message(monkeypatch):
     monkeypatch.setattr(settings, "tts_engine", "kokoro")
     manager = ModelManager()

@@ -152,7 +152,14 @@ class ModelManager:
                 elif isinstance(exc, FileNotFoundError):
                     self._error = "The official ONNX manifest or weights are missing. Check MODEL_DIR and restart the backend."
                 else:
-                    self._error = "The official ONNX model could not be loaded. See the backend logs for details."
+                    # The exception class is safe to expose and helps distinguish
+                    # dependency incompatibilities from asset or network failures.
+                    # Keep the exception message in logs only: it can contain
+                    # filesystem paths, signed URLs, or authentication details.
+                    self._error = (
+                        f"The official ONNX model could not be loaded ({error_name}). "
+                        "See the backend logs for details."
+                    )
                 logger.debug("Model loading exception category: %s", error_name)
                 self._ready.clear()
 
