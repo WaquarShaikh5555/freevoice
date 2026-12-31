@@ -119,6 +119,7 @@ class JobQueue:
         max_queue_wait_seconds: int = 300,
         persistence: Optional[JobPersistence] = None,
         job_loader: Optional[Callable[[Job], None]] = None,
+        external_modes: Optional[set[str]] = None,
     ) -> None:
         self._max_queue = max_queue
         self._max_active_per_ip = max_active_per_ip
@@ -127,12 +128,18 @@ class JobQueue:
         self._max_queue_wait_seconds = max_queue_wait_seconds
         self._persistence = persistence
         self._job_loader = job_loader
+        # Modes handled by a separate continuous worker must not be restored,
+        # expired, or executed by a request-scoped web process.
+        self._external_modes = set(external_modes or ())
         self._last_store_prune = 0.0
         self._jobs: dict[str, Job] = {}
         self._order: list[str] = []
         self._lock = threading.Condition()
         self._stop = False
         self._thread = threading.Thread(target=self._run, name="freevoice-worker", daemon=True)
+
+    def _external(self, job: Job) -> bool:
+        return job.mode in self._external_modes
 
     def start(self) -> None:
         if self._persistence is not None:
@@ -145,6 +152,11 @@ class JobQueue:
                 logger.exception("Could not list durable clone jobs")
                 active_jobs = []
             for job in active_jobs:
+                if self._external(job):
+                    # The daemon owns this row. In particular, do not reset
+                    # started_at or write a queued recovery state on every
+                    # status poll from a fresh web container.
+                    continue
                 try:
                     self.restore(job)
                 except Exception:
@@ -164,6 +176,11 @@ class JobQueue:
     def restore(self, job: Job) -> Job:
         """Adopt a repository job and reconstruct its executable callback."""
         if self._persistence is None or job.mode != "clone":
+            return job
+        if self._external(job):
+            # The row is already durable; the web process only needs its
+            # metadata and must never adopt executable work for it.
+            job.reference_audio = None
             return job
         with self._lock:
             existing = self._jobs.get(job.job_id)
@@ -201,24 +218,25 @@ class JobQueue:
         self.persist(job, force=True)
         return job
 
-    def stop(self) -> None:
+    def stop(self, *, graceful: bool = False) -> None:
         callbacks: list[Callable[[], None]] = []
         changed: list[Job] = []
         with self._lock:
             self._stop = True
-            for job in self._jobs.values():
-                if job.status == JobStatus.QUEUED:
-                    job.status = JobStatus.FAILED
-                    job.error = "Server shutting down; the job was cancelled."
-                    job.finished_at = time.time()
-                    job.update_progress({
-                        "stage": "failed",
-                        "message": "Server shutting down; the job was cancelled.",
-                        "percent": None,
-                    })
-                    changed.append(job)
-                    if job.cleanup:
-                        callbacks.append(job.cleanup)
+            if not graceful:
+                for job in self._jobs.values():
+                    if job.status == JobStatus.QUEUED:
+                        job.status = JobStatus.FAILED
+                        job.error = "Server shutting down; the job was cancelled."
+                        job.finished_at = time.time()
+                        job.update_progress({
+                            "stage": "failed",
+                            "message": "Server shutting down; the job was cancelled.",
+                            "percent": None,
+                        })
+                        changed.append(job)
+                        if job.cleanup:
+                            callbacks.append(job.cleanup)
             self._lock.notify_all()
         for job in changed:
             try:
@@ -230,6 +248,11 @@ class JobQueue:
                 callback()
             except Exception:
                 logger.exception("queue cleanup failed")
+        if graceful and self._thread.is_alive():
+            # The worker loop returns after its current inference attempt.
+            # Queued durable rows are deliberately left queued for the next
+            # daemon instance instead of being cancelled during a rollout.
+            self._thread.join()
 
     def enqueue(
         self,
@@ -245,6 +268,8 @@ class JobQueue:
         request: Optional[dict[str, Any]] = None,
         reference_audio: Optional[bytes] = None,
     ) -> Job:
+        if mode in self._external_modes and self._persistence is None:
+            raise QueueFullError("This job mode requires durable external-worker storage.")
         # A durable idempotency lookup is required before creating a new row;
         # the in-memory check below remains the fast path during normal life.
         if self._persistence is not None and mode == "clone" and idempotency_key:
@@ -324,6 +349,10 @@ class JobQueue:
                 # The durable row now owns the reference blob. Keeping a second
                 # copy in memory is unnecessary, especially for a 10 MB upload.
                 job.reference_audio = None
+                if mode in self._external_modes:
+                    # Do not put an externally owned job in this process's FIFO.
+                    # Its worker will recover the row independently.
+                    return job
             self._jobs[job.job_id] = job
             self._order.append(job.job_id)
             self._lock.notify_all()
@@ -339,6 +368,9 @@ class JobQueue:
             # here also makes status/audio URLs survive container restarts.
             job = self._persistence.get(job_id)
             if job is not None:
+                if self._external(job):
+                    job.reference_audio = None
+                    return job
                 return self.restore(job)
         return None
 
@@ -377,7 +409,7 @@ class JobQueue:
     def _next_queued(self) -> Optional[Job]:
         for jid in self._order:
             job = self._jobs[jid]
-            if job.status == JobStatus.QUEUED:
+            if job.status == JobStatus.QUEUED and not self._external(job):
                 return job
         return None
 
@@ -409,6 +441,7 @@ class JobQueue:
         expired = [
             job for job in self._jobs.values()
             if job.status == JobStatus.QUEUED
+            and not self._external(job)
             and (job.queue_wait_started_at or job.created_at) < cutoff
         ]
         for job in expired:

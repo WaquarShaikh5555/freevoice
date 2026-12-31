@@ -9,10 +9,13 @@ states that creating Gradio or Docker Spaces requires a paid plan. The CPU Basic
 hardware having no hourly charge does not make creating those Spaces free.
 
 For a durable service, the backend must run on an **always-on CPU machine or
-VM**. A static frontend, Cloudflare Pages, ordinary Vercel serverless functions,
-or another serverless function does not replace that backend. Vercel Container
-Runtime can host the model, but its instances can scale down after idle and its
-filesystem is ephemeral; it is not an always-on or persistent-storage guarantee.
+VM**, or on a continuously running worker such as Vercel Daemons. A static
+frontend, Cloudflare Pages, ordinary Vercel serverless functions, or another
+serverless function does not replace that backend. Vercel Container Runtime
+HTTP instances can scale down after idle and their filesystem is ephemeral;
+they are not an always-on or persistent-storage guarantee. The daemon path
+below keeps the inference process alive, while Supabase remains the durable
+job/audio store.
 
 ### Current hybrid Vercel routing
 
@@ -61,6 +64,22 @@ deployment must also have its model assets available in the image or on
 persistent storage; otherwise every cold start can require another large
 download. Verify `/health`, `/capabilities`, a real synthetic clone, polling,
 restart recovery, and WAV playback before promoting the new clone route.
+
+### Vercel continuous clone worker
+
+Vercel Daemons are in public beta and require the backend project's root
+directory to be the repository root. The repository-root `vercel.json` declares
+`clone-worker` with zero instances initially. `Dockerfile.vercel` serves the
+request-scoped API from the repository root, while `backend/Dockerfile.moss`
+builds the same MOSS image with `backend/` as the daemon build context.
+
+After validating the zero-instance deployment, set the server-side
+`FREEVOICE_EXTERNAL_CLONE_WORKER=true` variable on the backend project and
+change the daemon's `iad1` count to `1`, then deploy production. The API enqueues
+and reads durable rows without restoring them locally; the daemon explicitly
+overrides that setting and performs model loading/inference continuously. Keep
+the daemon at zero while testing, and verify its logs, a recovered job, and a
+new real clone before enabling it for traffic.
 
 A real clone test must use a recording you own or have explicit permission to
 clone, with its exact transcript. A successful built-in-voice TTS test does not

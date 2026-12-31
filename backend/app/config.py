@@ -84,6 +84,12 @@ class Settings:
     supabase_url: str = field(default_factory=lambda: _env_str("SUPABASE_URL", ""))
     supabase_service_role_key: str = field(default_factory=lambda: _env_str("SUPABASE_SERVICE_ROLE_KEY", ""))
     supabase_job_table: str = field(default_factory=lambda: _env_str("SUPABASE_JOB_TABLE", "freevoice_clone_jobs"))
+    # Vercel container functions are request-scoped and may be replaced between
+    # requests.  The public clone API can therefore delegate inference to a
+    # continuous daemon while retaining local TTS support on the same image.
+    external_clone_worker: bool = field(
+        default_factory=lambda: _env_bool("FREEVOICE_EXTERNAL_CLONE_WORKER", False)
+    )
 
     # Request limits (free-tier protection).
     max_text_chars: int = field(default_factory=lambda: _env_int("MAX_TEXT_CHARS", 1000))

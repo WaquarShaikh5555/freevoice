@@ -46,10 +46,14 @@ class SynthesisService:
         manager: ModelManager,
         store: FileStore,
         job_store: Optional[SupabaseCloneStore] = None,
+        external_clone_worker: Optional[bool] = None,
     ) -> None:
         self.manager = manager
         self.store = store
         self.job_store = job_store
+        self.external_clone_worker = (
+            settings.external_clone_worker if external_clone_worker is None else external_clone_worker
+        )
         self.storage_available = job_store is None
         self.queue = JobQueue(
             max_queue=settings.max_queue,
@@ -59,6 +63,7 @@ class SynthesisService:
             max_queue_wait_seconds=settings.max_queue_wait_seconds,
             persistence=job_store,
             job_loader=self._restore_job,
+            external_modes={"clone"} if self.external_clone_worker else set(),
         )
 
     def start(self) -> None:
@@ -71,8 +76,8 @@ class SynthesisService:
                 logger.exception("Durable clone storage is unavailable")
         self.queue.start()
 
-    def stop(self) -> None:
-        self.queue.stop()
+    def stop(self, *, graceful: bool = False) -> None:
+        self.queue.stop(graceful=graceful)
 
     def require_ready(self) -> None:
         try:
@@ -237,13 +242,26 @@ class SynthesisService:
                     "reference_sha256": reference_hash,
                 }
             )
-            self.require_ready()
-            runtime = self.manager.get_runtime()
-            if getattr(runtime, "engine", "moss") != "moss":
-                raise GenerationError(
-                    "Voice cloning requires TTS_ENGINE=moss. "
-                    "Kokoro provides built-in English voices only."
-                )
+            if self.external_clone_worker:
+                if self.job_store is None:
+                    raise GenerationError(
+                        "The external clone worker requires durable job storage."
+                    )
+                # The web function does not need to load the model. Its
+                # continuous worker performs this check after loading MOSS.
+                if getattr(self.manager, "engine", "moss") != "moss":
+                    raise GenerationError(
+                        "Voice cloning requires TTS_ENGINE=moss. "
+                        "Kokoro provides built-in English voices only."
+                    )
+            else:
+                self.require_ready()
+                runtime = self.manager.get_runtime()
+                if getattr(runtime, "engine", "moss") != "moss":
+                    raise GenerationError(
+                        "Voice cloning requires TTS_ENGINE=moss. "
+                        "Kokoro provides built-in English voices only."
+                    )
 
             def work() -> dict:
                 return self._generate(
@@ -276,9 +294,10 @@ class SynthesisService:
                 raise GenerationError(
                     "Durable clone storage could not save this request. Please try again later."
                 ) from exc
-            if job.work is not work:
-                # The queue returned an existing job for this key. The newly
-                # uploaded reference is not used by that job and must be removed.
+            if self.external_clone_worker or job.work is not work:
+                # The durable row owns the reference. The web process must not
+                # leave a second temporary copy behind, and an idempotent retry
+                # must remove the newly uploaded unused reference as before.
                 self.store.delete(reference_path)
                 self.store.release(reference_path)
             queued = True

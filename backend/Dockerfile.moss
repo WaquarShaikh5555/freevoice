@@ -1,0 +1,40 @@
+# Vercel MOSS API/daemon image. Build context: backend/.
+# Model assets are baked at build time so a cold container does not need to
+# download them while a short HTTP invocation is still open.
+FROM python:3.11-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PORT=80 \
+    TTS_ENGINE=moss \
+    MODEL_DIR=/app/models \
+    TMP_DIR=/tmp/freevoice-clone-tmp \
+    HF_HOME=/tmp/freevoice-hf \
+    CORS_ORIGINS=https://voice.eternalz.me,https://freevoice-three.vercel.app \
+    CPU_THREADS=1 \
+    ENABLE_WETEXT=false \
+    ENABLE_NORMALIZE_TTS_TEXT=false \
+    HF_HUB_DISABLE_XET=1 \
+    HF_HUB_DISABLE_PROGRESS_BARS=1
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libsndfile1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home freevoice
+
+WORKDIR /app
+COPY requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir -r /tmp/requirements.txt
+COPY --chown=freevoice:freevoice app /app/app
+
+RUN python -c "from pathlib import Path; from huggingface_hub import snapshot_download; import shutil; root=Path('/app/models'); tts=root/'MOSS-TTS-Nano-100M-ONNX'; codec=root/'MOSS-Audio-Tokenizer-Nano-ONNX'; tts.mkdir(parents=True,exist_ok=True); codec.mkdir(parents=True,exist_ok=True); snapshot_download(repo_id='OpenMOSS-Team/MOSS-TTS-Nano-100M-ONNX',local_dir=str(tts),allow_patterns=['*.onnx','*.data','*.json','tokenizer.model'],max_workers=2); snapshot_download(repo_id='OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX',local_dir=str(codec),allow_patterns=['*.onnx','*.data','*.json'],max_workers=2); required=[tts/'browser_poc_manifest.json',tts/'tts_browser_onnx_meta.json',tts/'tokenizer.model',tts/'moss_tts_prefill.onnx',tts/'moss_tts_decode_step.onnx',tts/'moss_tts_local_decoder.onnx',tts/'moss_tts_local_cached_step.onnx',tts/'moss_tts_local_fixed_sampled_frame.onnx',tts/'moss_tts_global_shared.data',tts/'moss_tts_local_shared.data',codec/'codec_browser_onnx_meta.json',codec/'moss_audio_tokenizer_encode.onnx',codec/'moss_audio_tokenizer_decode_full.onnx',codec/'moss_audio_tokenizer_decode_step.onnx',codec/'moss_audio_tokenizer_encode.data',codec/'moss_audio_tokenizer_decode_shared.data']; missing=[str(path) for path in required if not path.is_file()]; assert not missing, 'Missing model assets: '+', '.join(missing); shutil.rmtree('/tmp/freevoice-source',ignore_errors=True); [shutil.rmtree(path,ignore_errors=True) for path in root.rglob('.cache')]" \
+    && mkdir -p /tmp/freevoice-clone-tmp /tmp/freevoice-hf \
+    && chown -R freevoice:freevoice /app /tmp/freevoice-clone-tmp /tmp/freevoice-hf \
+    && chmod -R a+rX /app/models
+
+USER freevoice
+EXPOSE 80
+
+# Vercel Daemons overrides this with `python -m app.worker`.
+CMD ["sh", "-c", "python -m uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-80}"]

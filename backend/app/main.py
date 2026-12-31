@@ -159,6 +159,12 @@ def capabilities() -> CapabilitiesResponse:
             "engine": engine,
             "state": snapshot["state"],
             "ready": bool(snapshot["ready"]),
+            # A dedicated clone API can be ready for submissions even while
+            # its request-scoped local model is still loading. The continuous
+            # worker owns actual inference and recovery.
+            "clone_worker_ready": bool(
+                settings.external_clone_worker and getattr(manager, "engine", "moss") == "moss"
+            ),
             "error": snapshot["error"],
         },
         languages=[

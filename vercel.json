@@ -1,0 +1,12 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "daemons": {
+    "clone-worker": {
+      "root": "backend/",
+      "entrypoint": "Dockerfile.moss",
+      "command": ["python", "-m", "app.worker"],
+      "instances": { "iad1": 0 },
+      "terminationGracePeriodSeconds": 1800
+    }
+  }
+}

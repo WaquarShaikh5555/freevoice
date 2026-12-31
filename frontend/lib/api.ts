@@ -70,7 +70,7 @@ export type Job = {
   completed_chunks?: number | null;
 };
 export type Capabilities = {
-  model: { name: string; inference: string; engine?: 'moss' | 'kokoro'; state: string; ready: boolean; error?: string | null };
+  model: { name: string; inference: string; engine?: 'moss' | 'kokoro'; state: string; ready: boolean; clone_worker_ready?: boolean; error?: string | null };
   languages: Language[];
   language_detection: string;
   audio_formats: string[];

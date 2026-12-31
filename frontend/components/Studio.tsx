@@ -64,10 +64,10 @@ export function Studio({ mode }: { mode: Mode }) {
 
   useEffect(() => { loadCatalog(); }, [mode]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
-    if (capabilities?.model.ready) return;
+    if (capabilities?.model.ready || (mode === 'clone' && capabilities?.model.clone_worker_ready)) return;
     const timer = window.setInterval(loadCatalog, 5000);
     return () => window.clearInterval(timer);
-  }, [capabilities?.model.ready, loadCatalog]);
+  }, [capabilities?.model.ready, capabilities?.model.clone_worker_ready, loadCatalog, mode]);
 
   useEffect(() => {
     const jobId = job?.job_id;
@@ -151,7 +151,9 @@ export function Studio({ mode }: { mode: Mode }) {
   }, [job?.job_id, job?.status, job?.mode, statusRetry]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const working = submitting || job?.status === 'queued' || job?.status === 'processing';
-  const modelReady = Boolean(capabilities?.model.ready);
+  const modelReady = Boolean(
+    capabilities?.model.ready || (mode === 'clone' && capabilities?.model.clone_worker_ready),
+  );
   const modelFailed = capabilities?.model.state === 'failed';
   const languages = capabilities?.languages || [];
   const cloneAvailable = capabilities?.modes.includes('clone') ?? true;
