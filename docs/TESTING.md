@@ -32,6 +32,29 @@ speech-quality, listening, cloning, and deployment acceptance.
   path; generated `/`, `/tts`, `/clone`, and `/about` routes.
 - Cloudflare Function syntax check: passed with Node's module syntax checker.
 
+## Current public MOSS clone checks
+
+- Production frontend deployment `dpl_FzPDRqYBByBYYAJcKBPgDhAmAze2` was
+  `READY/PROMOTED` with `/api/moss/*` routed to `freevoice-clone.vercel.app`.
+- Public API smoke run `53005767546` submitted and polled clone job
+  `15357375fd0a469d90a86cb732874bae` through `voice.eternalz.me/api/moss`.
+  The job completed and returned a valid 476,204-byte, 48 kHz stereo WAV.
+- Public Chromium smoke run `53006300395` submitted clone job
+  `dc4cd15a71f3462f9dc788f48e3b2c72` through the actual clone form. Browser
+  requests stayed on `voice.eternalz.me/api/moss`; the audio element reached
+  `readyState=4`, `play()` resolved, and the downloaded WAV was 445,484 bytes.
+  No browser page errors were reported.
+- Supabase contained completed rows for the new jobs with the reported audio
+  sizes and no error. Recovery smoke run `53006609986` also retrieved older
+  job `b8269dd7316e4e098a351fd9bbca9d55` and its valid 476,204-byte WAV through
+  the public proxy after a backend uptime reset was observed. This verifies
+  durable completed-job/audio retrieval, not recovery of an in-flight job.
+- The originally reported job `a5e3a1e1d9884ce0af2af2e2bd8996f5` was absent
+  from the durable store and was not recovered. The successful checks above
+  are new synthetic-reference jobs, not a claim that the old job was restored.
+- These are technical checks only; they do not establish human listening
+  approval or resolve the reported cloned-speech pronunciation issue.
+
 ## Real Kokoro checks that passed
 
 These checks used the local verified assets in `backend/models/kokoro/`; model
@@ -102,17 +125,17 @@ FREEVOICE_REAL_KOKORO_TEST=1 .venv/bin/python -m pytest tests/test_kokoro_runtim
    network EOF, so full-G2P output was not compared. Standalone eSpeak vocabulary
    probes establish coverage only for sampled sentences, not pronunciation
    parity or quality.
-2. A newly deployed or local MOSS model load, live Supabase recovery, or
-   cloning quality for a person's voice. The durable recovery tests use test
-   doubles, not a live Supabase deployment. The MOSS binary weights are not present locally and Hugging Face
-   downloads were unavailable in the sandbox. The existing public MOSS endpoint
-   did produce a real cloned WAV with a synthetic reference as documented above;
-   that does not establish a new MOSS deployment or approve a user's voice.
+2. Cloning quality for a person's voice or recovery of an in-flight job across
+   a backend restart. The current public MOSS deployment and durable
+   completed-job/audio retrieval were verified with synthetic references as
+   documented above; this does not approve a user's voice or prove that every
+   active job resumes after a restart. The local MOSS binary weights are not
+   present in the authoring workspace.
 3. Human audible playback or speech-quality approval. WAV metadata, numerical
    inspection, and a resolved browser `play()` are not listening evidence.
-4. An external browser or mobile-device test. The sandbox could not reach the
-   Arena preview URL from its own network; local Chromium validation does not
-   verify public browser playback or a mobile microphone.
+4. A manual test in the user's Chrome or on a mobile device. A headless
+   Chromium test through the public deployed frontend passed playback and
+   download, but does not verify a mobile microphone or human listening.
 5. License clearance for redistribution of the optional Kokoro engine. Model,
    wrapper, npm-artifact, Misaki, eSpeak NG, and phonemizer-fork notices are
    tracked separately in `docs/MODEL_LICENSES.md`; GPL/LGPL dependency terms
@@ -123,15 +146,23 @@ FREEVOICE_REAL_KOKORO_TEST=1 .venv/bin/python -m pytest tests/test_kokoro_runtim
 - [x] Real local Kokoro ONNX inference produces non-empty 24 kHz WAV files.
 - [x] Direct API job and same-origin browser job complete with real Kokoro audio.
 - [x] Browser audio element loads and `play()` resolves in headless Chromium.
-- [x] Existing public MOSS cloning backend produced a valid WAV using a synthetic
-      reference (technical validation only).
+- [x] Current public MOSS cloning produced a valid WAV using the authorized
+      synthetic reference (technical validation only).
 - [x] Public hybrid clone route and public Kokoro TTS route returned valid WAVs.
-- [ ] Clone idempotency and newer progress metadata are verified on a current
-      MOSS backend (the existing legacy MOSS service does not provide them).
+- [x] A pre-existing completed clone job and its WAV remained retrievable through
+      the public proxy after a backend uptime reset was observed.
+- [ ] Recovery of an in-flight clone job across a backend restart is verified.
+- [ ] Clone idempotency and newer progress metadata are verified on the current
+      MOSS backend (the existing legacy MOSS service did not provide them).
 - [ ] A person listens to and approves representative Kokoro speech.
+- [ ] A person listens to and approves representative cloned speech, including
+      the reported “cloning” sounding like “claiming” pronunciation issue.
 - [ ] Full Misaki G2P is installed and compared against the fallback on representative text.
-- [ ] Real MOSS TTS and authorized voice cloning produce and play WAV output.
-- [ ] Browser preview and WAV download work through an external deployed frontend.
+- [x] Authorized MOSS voice cloning produces and plays WAV output through the
+      public frontend in headless Chromium.
+- [ ] Real MOSS built-in-voice TTS produces and plays WAV output.
+- [x] Browser preview and WAV download work through the public deployed frontend
+      in headless Chromium.
 - [ ] Invalid uploads, unsupported languages, consent, and queue limits are rejected
       in the live deployment (unit/API-double coverage is already present).
 - [ ] Reference and generated temporary files are removed/expired in the live deployment.

@@ -20,7 +20,7 @@ The current frontend deployment keeps Kokoro for ordinary built-in-voice TTS and
 uses a separate MOSS backend for voice cloning:
 
 - `/api/:path*` rewrites to `https://freevoice-api.vercel.app/:path*` (Kokoro).
-- `/api/moss/:path*` rewrites to `https://api.eternalz.me/:path*` (MOSS).
+- `/api/moss/:path*` rewrites to `https://freevoice-clone.vercel.app/:path*` (MOSS).
 - The clone page loads `/api/moss/capabilities`, submits to
   `/api/moss/generate/clone`, and polls/downloads clone jobs through the same
   prefix. Ordinary TTS continues through `/api`.
