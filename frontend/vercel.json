@@ -7,7 +7,7 @@
   "rewrites": [
     {
       "source": "/api/moss/:path*",
-      "destination": "https://api.eternalz.me/:path*"
+      "destination": "https://freevoice-clone.vercel.app/:path*"
     },
     {
       "source": "/api/:path*",

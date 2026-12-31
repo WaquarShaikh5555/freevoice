@@ -26,7 +26,7 @@ const nextConfig = {
           return [
             {
               source: '/api/moss/:path*',
-              destination: `${process.env.CLONE_BACKEND_INTERNAL_URL || 'https://api.eternalz.me'}/:path*`,
+              destination: `${process.env.CLONE_BACKEND_INTERNAL_URL || 'https://freevoice-clone.vercel.app'}/:path*`,
             },
             {
               source: '/api/:path*',
