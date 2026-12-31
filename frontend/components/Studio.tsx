@@ -8,6 +8,10 @@ import { ReferenceRecorder } from './ReferenceRecorder';
 
 type Mode = 'tts' | 'clone';
 
+const POLL_INTERVAL_MS = 1200;
+const STATUS_REQUEST_TIMEOUT_MS = 10000;
+const STATUS_RETRY_INTERVAL_MS = 3000;
+
 export function Studio({ mode }: { mode: Mode }) {
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
   const [voices, setVoices] = useState<Voice[]>([]);
@@ -22,6 +26,7 @@ export function Studio({ mode }: { mode: Mode }) {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [statusError, setStatusError] = useState('');
+  const [statusRetry, setStatusRetry] = useState(0);
 
   const loadCatalog = useCallback(async () => {
     try {
@@ -54,33 +59,67 @@ export function Studio({ mode }: { mode: Mode }) {
   }, [capabilities?.model.ready, loadCatalog]);
 
   useEffect(() => {
-    if (!job || (job.status !== 'queued' && job.status !== 'processing')) return;
+    const jobId = job?.job_id;
+    const status = job?.status;
+    if (!jobId || (status !== 'queued' && status !== 'processing')) return;
+
     let cancelled = false;
     let timer: number | null = null;
+    let requestController: AbortController | null = null;
+    let requestTimeout: number | null = null;
+    let consecutiveErrors = 0;
 
     const poll = async () => {
+      if (cancelled) return;
+      const controller = new AbortController();
+      requestController = controller;
+      requestTimeout = window.setTimeout(() => controller.abort(), STATUS_REQUEST_TIMEOUT_MS);
+      let terminal = false;
+
       try {
-        const updated = await apiRequest<Job>(`/jobs/${job.job_id}`);
+        const updated = await apiRequest<Job>(`/jobs/${jobId}`, {
+          cache: 'no-store',
+          signal: controller.signal,
+        });
         if (cancelled) return;
+        terminal = updated.status === 'completed' || updated.status === 'failed';
+        consecutiveErrors = 0;
         setJob(updated);
         setStatusError('');
       } catch (cause) {
         if (!cancelled) {
-          setStatusError(cause instanceof Error ? cause.message : 'Could not check the job status.');
+          consecutiveErrors += 1;
+          const timedOut = cause instanceof Error && cause.name === 'AbortError';
+          setStatusError(timedOut
+            ? 'Status check timed out. The job may still be running; retrying automatically.'
+            : cause instanceof Error
+              ? cause.message
+              : 'Could not check the job status. Retrying automatically.');
         }
       } finally {
-        // Keep checking while the job remains active, even when the status has
-        // not changed yet. A completed or failed status triggers cleanup.
-        if (!cancelled) timer = window.setTimeout(poll, 1200);
+        if (requestTimeout !== null) {
+          window.clearTimeout(requestTimeout);
+          requestTimeout = null;
+        }
+        // A status response can remain "processing" for many polls. Always
+        // schedule the next check until a terminal status is received.
+        if (!cancelled && !terminal) {
+          timer = window.setTimeout(
+            poll,
+            consecutiveErrors > 0 ? STATUS_RETRY_INTERVAL_MS : POLL_INTERVAL_MS,
+          );
+        }
       }
     };
 
-    timer = window.setTimeout(poll, 1200);
+    timer = window.setTimeout(poll, 250);
     return () => {
       cancelled = true;
       if (timer !== null) window.clearTimeout(timer);
+      if (requestTimeout !== null) window.clearTimeout(requestTimeout);
+      requestController?.abort();
     };
-  }, [job?.job_id, job?.status]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [job?.job_id, job?.status, statusRetry]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const working = submitting || job?.status === 'queued' || job?.status === 'processing';
   const modelReady = Boolean(capabilities?.model.ready);
@@ -122,11 +161,11 @@ export function Studio({ mode }: { mode: Mode }) {
     }
   };
 
-  const retryStatus = async () => {
+  const retryStatus = () => {
     if (!job) return;
     setStatusError('');
-    try { setJob(await apiRequest<Job>(`/jobs/${job.job_id}`)); }
-    catch (cause) { setStatusError(cause instanceof Error ? cause.message : 'Could not check the job status.'); }
+    // Restart the same polling loop and abort any request that is stuck.
+    setStatusRetry((value) => value + 1);
   };
 
   const title = mode === 'clone' ? 'Clone a voice. responsibly.' : 'Give your words a voice.';
@@ -236,7 +275,15 @@ export function Studio({ mode }: { mode: Mode }) {
             </div>
             <p className="mt-3 text-xs leading-5 text-muted">MOSS detects language from the text. The selector validates the requested language against the model card; Hindi is not supported.</p>
             <button type="button" className="btn-primary mt-6 w-full sm:w-auto" disabled={!canGenerate} onClick={generate}>
-              {submitting ? 'Starting…' : working ? 'Generating…' : mode === 'clone' ? 'Clone voice & generate' : 'Generate speech'}
+              {submitting
+                ? 'Starting…'
+                : job?.status === 'queued'
+                  ? 'Queued…'
+                  : job?.status === 'processing'
+                    ? 'Generating…'
+                    : mode === 'clone'
+                      ? 'Clone voice & generate'
+                      : 'Generate speech'}
               {!working && <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12h14m-5-5 5 5-5 5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg>}
             </button>
           </section>
@@ -254,9 +301,12 @@ export function Studio({ mode }: { mode: Mode }) {
               <div role="alert" className="rounded-xl border border-red-900/60 bg-red-950/20 p-4 text-sm text-red-200">
                 <p className="font-medium">Generation failed</p>
                 <p className="mt-2 leading-5">{job.error || 'The model could not generate this request.'}</p>
+                <button type="button" className="btn-secondary mt-4 !py-2" onClick={generate} disabled={submitting}>
+                  Try again
+                </button>
               </div>
             ) : working ? (
-              <div className="rounded-xl border border-line bg-[#0d0f11] p-5">
+              <div role="status" aria-live="polite" className="rounded-xl border border-line bg-[#0d0f11] p-5">
                 <div className="mb-4 flex items-center gap-3">
                   <span className="h-3 w-3 animate-pulse rounded-full bg-accent" />
                   <p className="text-sm font-medium capitalize">{job?.status === 'queued' ? 'Waiting in queue' : 'Processing on CPU'}</p>
@@ -272,8 +322,9 @@ export function Studio({ mode }: { mode: Mode }) {
               </div>
             )}
             {statusError && (
-              <div className="mt-4 rounded-lg border border-amber-900/60 bg-amber-950/20 p-3 text-xs text-amber-100">
+              <div role="alert" className="mt-4 rounded-lg border border-amber-900/60 bg-amber-950/20 p-3 text-xs text-amber-100">
                 <p>{statusError}</p>
+                <p className="mt-1 leading-5 text-amber-200/80">Your inputs are saved. You can retry the status check without starting a duplicate job.</p>
                 <button type="button" className="mt-2 underline underline-offset-4" onClick={retryStatus}>Check status again</button>
               </div>
             )}
