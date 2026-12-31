@@ -55,16 +55,31 @@ export function Studio({ mode }: { mode: Mode }) {
 
   useEffect(() => {
     if (!job || (job.status !== 'queued' && job.status !== 'processing')) return;
-    const timer = window.setTimeout(async () => {
+    let cancelled = false;
+    let timer: number | null = null;
+
+    const poll = async () => {
       try {
         const updated = await apiRequest<Job>(`/jobs/${job.job_id}`);
+        if (cancelled) return;
         setJob(updated);
         setStatusError('');
       } catch (cause) {
-        setStatusError(cause instanceof Error ? cause.message : 'Could not check the job status.');
+        if (!cancelled) {
+          setStatusError(cause instanceof Error ? cause.message : 'Could not check the job status.');
+        }
+      } finally {
+        // Keep checking while the job remains active, even when the status has
+        // not changed yet. A completed or failed status triggers cleanup.
+        if (!cancelled) timer = window.setTimeout(poll, 1200);
       }
-    }, 1200);
-    return () => window.clearTimeout(timer);
+    };
+
+    timer = window.setTimeout(poll, 1200);
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
   }, [job?.job_id, job?.status]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const working = submitting || job?.status === 'queued' || job?.status === 'processing';
