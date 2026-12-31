@@ -65,6 +65,7 @@ def test_queue_wait_expiry_cleans_up_reference():
     )
     job = queue.enqueue(mode="clone", client_ip="one", work=lambda: {}, cleanup=cleaned.set)
     job.created_at -= 2
+    job.queue_wait_started_at = job.created_at
     queue.start()
     assert cleaned.wait(2)
     assert job.status == JobStatus.FAILED

@@ -153,7 +153,9 @@ def test_interrupted_clone_is_recovered_from_temporary_reference(tmp_path, monke
         job_id=job_id,
         mode="clone",
         client_ip="127.0.0.1",
-        created_at=time.time(),
+        # Recovery must not immediately expire an old in-flight job merely
+        # because its original queue wait crossed the configured timeout.
+        created_at=time.time() - 400,
         language="en",
         status=JobStatus.PROCESSING,
         started_at=time.time() - 1,

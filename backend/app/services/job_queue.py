@@ -54,6 +54,9 @@ class Job:
     audio_data: Optional[bytes] = field(default=None, repr=False)
     audio_bytes: Optional[int] = None
     _last_persist_at: float = field(default=0.0, repr=False)
+    # A recovered job gets a fresh queue-wait window without changing its
+    # original creation timestamp. This is intentionally not a public field.
+    queue_wait_started_at: Optional[float] = field(default=None, repr=False)
 
     # Progress is metadata, not a second source of job status. The worker and
     # HTTP threads can read it while inference is running on the worker.
@@ -162,6 +165,15 @@ class JobQueue:
         """Adopt a repository job and reconstruct its executable callback."""
         if self._persistence is None or job.mode != "clone":
             return job
+        with self._lock:
+            existing = self._jobs.get(job.job_id)
+            if existing is not None:
+                return existing
+        if job.status in (JobStatus.QUEUED, JobStatus.PROCESSING):
+            # The old creation time must remain in the public journal, but it
+            # must not immediately consume the replacement worker's wait
+            # budget after a cold start or container restart.
+            job.queue_wait_started_at = time.time()
         try:
             if self._job_loader is not None:
                 self._job_loader(job)
@@ -287,6 +299,7 @@ class JobQueue:
                 mode=mode,
                 client_ip=client_ip,
                 created_at=time.time(),
+                queue_wait_started_at=time.time(),
                 language=language,
                 voice=voice,
                 work=work,
@@ -395,7 +408,8 @@ class JobQueue:
         cutoff = time.time() - self._max_queue_wait_seconds
         expired = [
             job for job in self._jobs.values()
-            if job.status == JobStatus.QUEUED and job.created_at < cutoff
+            if job.status == JobStatus.QUEUED
+            and (job.queue_wait_started_at or job.created_at) < cutoff
         ]
         for job in expired:
             job.status = JobStatus.FAILED
