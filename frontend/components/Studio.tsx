@@ -27,6 +27,7 @@ export function Studio({ mode }: { mode: Mode }) {
   const [language, setLanguage] = useState('');
   const [voice, setVoice] = useState('');
   const [reference, setReference] = useState<File | null>(null);
+  const [referencePreview, setReferencePreview] = useState<File | null>(null);
   const [transcript, setTranscript] = useState('');
   const [consent, setConsent] = useState(false);
   const [job, setJob] = useState<Job | null>(null);
@@ -307,7 +308,14 @@ export function Studio({ mode }: { mode: Mode }) {
                 </div>
                 <span className="rounded-md border border-line px-2 py-1 text-[10px] uppercase tracking-wider text-muted">step 01</span>
               </div>
-              <ReferenceRecorder value={reference} onChange={setReference} />
+              <ReferenceRecorder
+                value={reference}
+                previewValue={referencePreview}
+                onChange={(file, preview) => {
+                  setReference(file);
+                  setReferencePreview(preview === undefined ? file : preview);
+                }}
+              />
               <div className="mt-5">
                 <label className="label" htmlFor="reference-transcript">Reference transcript</label>
                 <textarea id="reference-transcript" className="field min-h-24 resize-y" value={transcript} onChange={(event) => setTranscript(event.target.value)} maxLength={1000} placeholder="Type exactly what is said in the reference recording…" />
