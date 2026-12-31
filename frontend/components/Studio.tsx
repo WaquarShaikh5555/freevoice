@@ -309,9 +309,9 @@ export function Studio({ mode }: { mode: Mode }) {
               <div role="status" aria-live="polite" className="rounded-xl border border-line bg-[#0d0f11] p-5">
                 <div className="mb-4 flex items-center gap-3">
                   <span className="h-3 w-3 animate-pulse rounded-full bg-accent" />
-                  <p className="text-sm font-medium capitalize">{job?.status === 'queued' ? 'Waiting in queue' : 'Processing on CPU'}</p>
+                  <p className="text-sm font-medium capitalize">{submitting ? 'Starting generation' : job?.status === 'queued' ? 'Waiting in queue' : 'Processing on CPU'}</p>
                 </div>
-                <p className="text-xs leading-5 text-muted">One inference worker is active. Keep this page open; there is no fake progress or estimated finish time.</p>
+                <p className="text-xs leading-5 text-muted">{submitting ? 'Waiting for the backend to accept your request…' : 'One inference worker is active. Keep this page open; there is no fake progress or estimated finish time.'}</p>
                 <div className="mt-4 h-1 overflow-hidden rounded-full bg-line"><div className="h-full w-1/3 animate-pulse rounded-full bg-accent" /></div>
               </div>
             ) : (
