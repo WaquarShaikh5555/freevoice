@@ -99,6 +99,11 @@ class Settings:
     max_queue: int = field(default_factory=lambda: _env_int("MAX_QUEUE", 10))
     max_active_per_ip: int = field(default_factory=lambda: _env_int("MAX_ACTIVE_PER_IP", 3))
     max_queue_wait_seconds: int = field(default_factory=lambda: _env_int("MAX_QUEUE_WAIT_SECONDS", 300))
+    # Lease used by the continuous durable clone worker. It is renewed while
+    # inference is active; stale claims can then be recovered after a crash.
+    clone_claim_lease_seconds: int = field(
+        default_factory=lambda: max(60, _env_int("CLONE_CLAIM_LEASE_SECONDS", 300))
+    )
 
     # CORS: comma-separated allowed origins.
     cors_origins: list[str] = field(

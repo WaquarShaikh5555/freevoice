@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import threading
 import time
 from pathlib import Path
 from typing import Optional
@@ -19,7 +20,11 @@ from app.progress import progress_scope, report_progress
 from app.inference.model_manager import ModelManager, ModelUnavailable
 from app.services.file_store import FileStore
 from app.services.job_queue import Job, JobQueue, JobStatus
-from app.services.supabase_job_store import SupabaseCloneStore, SupabaseJobStoreError
+from app.services.supabase_job_store import (
+    CloneClaimLostError,
+    SupabaseCloneStore,
+    SupabaseJobStoreError,
+)
 from app.services import validation
 
 logger = logging.getLogger("freevoice.synthesis")
@@ -74,10 +79,30 @@ class SynthesisService:
             except Exception:
                 self.storage_available = False
                 logger.exception("Durable clone storage is unavailable")
+        # In external mode this process is only a durable API façade. Starting
+        # the in-memory FIFO here would restore rows owned by the daemon and
+        # would recreate the cold-start recovery loop we are trying to avoid.
+        if self.external_clone_worker:
+            return
         self.queue.start()
 
     def stop(self, *, graceful: bool = False) -> None:
         self.queue.stop(graceful=graceful)
+
+    def clone_worker_ready(self) -> bool:
+        """Check actual daemon liveness, not just deployment configuration."""
+        if not self.external_clone_worker:
+            return True
+        if self.job_store is None:
+            return False
+        checker = getattr(self.job_store, "worker_ready", None)
+        if not callable(checker):
+            return False
+        try:
+            return bool(checker())
+        except Exception:
+            logger.exception("Could not read continuous clone-worker readiness")
+            return False
 
     def require_ready(self) -> None:
         try:
@@ -105,8 +130,12 @@ class SynthesisService:
                 "Durable clone storage is unavailable. Please try again later; ordinary TTS is unaffected."
             ) from exc
 
-    def _restore_job(self, job: Job) -> None:
-        """Rebuild a recovered clone from its temporary durable reference."""
+    def _restore_job(self, job: Job, *, reset: bool = True) -> None:
+        """Rebuild a recovered clone from its temporary durable reference.
+
+        ``reset=False`` is used after an atomic database claim: the row is
+        already processing and its claim/started timestamps must be retained.
+        """
         if job.status not in (JobStatus.QUEUED, JobStatus.PROCESSING):
             return
         request = job.request or {}
@@ -135,20 +164,24 @@ class SynthesisService:
 
         job.work = work
         job.cleanup = lambda: (self.store.delete(path), self.store.release(path))
-        job.status = JobStatus.QUEUED
-        job.started_at = None
-        job.finished_at = None
-        job.error = None
         job.audio_path = None
         job.audio_data = None
-        job.update_progress({
-            "stage": "queued",
-            "message": "Resuming after a backend restart.",
-            "percent": 0.0,
-            "current_chunk": 0,
-            "total_chunks": None,
-            "completed_chunks": 0,
-        })
+        if reset:
+            job.status = JobStatus.QUEUED
+            job.started_at = None
+            job.finished_at = None
+            job.error = None
+            job.claim_token = None
+            job.claim_expires_at = None
+            job._claims_reset = True
+            job.update_progress({
+                "stage": "queued",
+                "message": "Resuming after a backend restart.",
+                "percent": 0.0,
+                "current_chunk": 0,
+                "total_chunks": None,
+                "completed_chunks": 0,
+            })
 
     def submit_tts(
         self,
@@ -159,6 +192,11 @@ class SynthesisService:
         client_ip: str,
         idempotency_key: Optional[str] = None,
     ) -> Job:
+        if self.external_clone_worker:
+            raise GenerationError(
+                "This deployment delegates cloning to a continuous worker. "
+                "Use the ordinary TTS backend for built-in voices."
+            )
         language_check = validation.validate_language(language)
         if not language_check.ok:
             raise GenerationError(language_check.error or "Unsupported language.")
@@ -246,6 +284,10 @@ class SynthesisService:
                 if self.job_store is None:
                     raise GenerationError(
                         "The external clone worker requires durable job storage."
+                    )
+                if not self.clone_worker_ready():
+                    raise GenerationError(
+                        "The continuous clone worker is not ready. Please try again shortly."
                     )
                 # The web function does not need to load the model. Its
                 # continuous worker performs this check after loading MOSS.
@@ -407,6 +449,69 @@ class SynthesisService:
                 self.store.delete(reference_path)
                 self.store.release(reference_path)
 
+    def run_claimed(self, job: Job) -> None:
+        """Execute one row already claimed by the continuous worker.
+
+        This path deliberately bypasses ``JobQueue.start()``: the daemon polls
+        for claims itself, while the request-scoped web process never adopts
+        executable work for durable rows.
+        """
+        if self.job_store is None or not job.claim_token:
+            raise ValueError("A durable clone claim is required")
+        heartbeat = getattr(self.job_store, "heartbeat", None)
+        if not callable(heartbeat):
+            raise RuntimeError("The durable store does not support claim heartbeats")
+        try:
+            self._restore_job(job, reset=False)
+        except Exception:
+            logger.exception("Could not restore claimed clone job %s", job.job_id)
+            job.status = JobStatus.FAILED
+            job.error = "The temporary reference recording is unavailable. Please try again."
+            job.finished_at = time.time()
+            job.update_progress({
+                "stage": "failed",
+                "message": job.error,
+                "percent": None,
+            })
+            try:
+                self.queue.persist(job, force=True)
+            except CloneClaimLostError:
+                logger.warning("Clone claim %s was lost during recovery", job.job_id)
+            except Exception:
+                logger.exception("Could not persist failed recovery for %s", job.job_id)
+            self.queue._cleanup(job)
+            return
+
+        stop_heartbeat = threading.Event()
+        claim_lost = threading.Event()
+
+        def renew_claim() -> None:
+            interval = max(1.0, job.claim_lease_seconds / 3.0)
+            while not stop_heartbeat.wait(interval):
+                try:
+                    heartbeat(job, job.claim_lease_seconds)
+                except CloneClaimLostError:
+                    claim_lost.set()
+                    logger.warning("Clone claim %s was lost", job.job_id)
+                    return
+                except Exception:
+                    logger.exception("Could not renew clone claim for %s", job.job_id)
+
+        heartbeat_thread = threading.Thread(
+            target=renew_claim,
+            name=f"freevoice-claim-{job.job_id[:8]}",
+            daemon=True,
+        )
+        heartbeat_thread.start()
+        try:
+            self._run_job(job)
+        finally:
+            stop_heartbeat.set()
+            heartbeat_thread.join(timeout=2.0)
+            self.queue._cleanup(job)
+        if claim_lost.is_set():
+            logger.warning("Clone job %s finished after its claim was lost", job.job_id)
+
     def _run_job(self, job: Job) -> None:
         try:
             # The runtime reports through this worker-thread-local channel.
@@ -454,6 +559,10 @@ class SynthesisService:
                 })
             try:
                 self.queue.persist(job, force=True)
+            except CloneClaimLostError:
+                # Another daemon owns the row now. Do not turn the local
+                # result into a failed write or overwrite the newer claim.
+                logger.warning("Final update skipped for unclaimed job %s", job.job_id)
             except Exception:
                 logger.exception("Could not save final job state for %s", job.job_id)
                 if job.status == JobStatus.COMPLETED:

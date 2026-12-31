@@ -26,11 +26,26 @@ from app.services.job_queue import IdempotencyConflictError, Job, JobStatus
 
 logger = logging.getLogger("freevoice.supabase_jobs")
 
+# Status polling must not download the temporary reference or generated WAV
+# blobs. Recovery explicitly opts into the reference column; audio downloads
+# use the dedicated audio() query below.
+_JOB_METADATA_COLUMNS = (
+    "id,client_ip,created_at,started_at,finished_at,status,language,voice,error,"
+    "audio_bytes,duration_seconds,sample_rate,progress_stage,progress_message,"
+    "progress_percent,current_chunk,total_chunks,completed_chunks,idempotency_key,"
+    "request_fingerprint,target_text,reference_transcript,reference_sha256,"
+    "updated_at,expires_at,claim_token,claim_expires_at"
+)
+
 
 class SupabaseJobStoreError(RuntimeError):
     def __init__(self, message: str, *, status_code: Optional[int] = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+
+
+class CloneClaimLostError(SupabaseJobStoreError):
+    """Another worker owns the row now; the stale writer must not update it."""
 
 
 class SupabaseCloneStore:
@@ -133,6 +148,18 @@ class SupabaseCloneStore:
         value = row.get(key)
         return int(value) if value is not None else None
 
+    @staticmethod
+    def _timestamp(row: dict[str, Any], key: str) -> Optional[float]:
+        value = row.get(key)
+        if value is None:
+            return None
+        if isinstance(value, (int, float)):
+            return float(value)
+        try:
+            return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+        except ValueError as exc:
+            raise SupabaseJobStoreError("Supabase returned an invalid claim timestamp.") from exc
+
     def _metadata(self, job: Job, *, include_request: bool = False) -> dict[str, Any]:
         request = job.request or {}
         now = time.time()
@@ -162,6 +189,17 @@ class SupabaseCloneStore:
             # their real finish time, so retries cannot extend retention.
             "expires_at": self._iso((job.finished_at or now) + self._ttl),
         }
+        if terminal or job._claims_reset:
+            # A terminal row must not remain claimable by a stale worker. A
+            # local recovery explicitly releases an expired legacy claim.
+            payload.update({"claim_token": None, "claim_expires_at": None})
+        elif job.claim_token:
+            # Metadata writes and claim heartbeats renew the lease. The
+            # conditional UPDATE in update()/heartbeat() protects ownership.
+            payload.update({
+                "claim_token": job.claim_token,
+                "claim_expires_at": self._iso(now + max(60, job.claim_lease_seconds)),
+            })
         if include_request:
             payload.update({
                 "target_text": request.get("text"),
@@ -211,6 +249,8 @@ class SupabaseCloneStore:
             sample_rate=self._integer(row, "sample_rate"),
             idempotency_key=row.get("idempotency_key"),
             request_fingerprint=row.get("request_fingerprint"),
+            claim_token=row.get("claim_token"),
+            claim_expires_at=self._timestamp(row, "claim_expires_at"),
             progress_stage=row.get("progress_stage") or "queued",
             progress_message=row.get("progress_message") or "Waiting for the CPU worker.",
             progress_percent=self._number(row, "progress_percent"),
@@ -221,29 +261,40 @@ class SupabaseCloneStore:
             reference_audio=reference_audio,
         )
 
+    @staticmethod
+    def _select(*, include_reference: bool) -> str:
+        return _JOB_METADATA_COLUMNS + (",reference_audio" if include_reference else "")
+
     def ping(self) -> None:
         self._request("GET", f"/rest/v1/{self._table}", query={"select": "id", "limit": "1"})
 
-    def get(self, job_id: str) -> Optional[Job]:
+    def get(self, job_id: str, *, include_reference: bool = True) -> Optional[Job]:
         rows = self._request(
             "GET",
             f"/rest/v1/{self._table}",
-            query={"id": f"eq.{job_id}", "select": "*", "limit": "1"},
+            query={"id": f"eq.{job_id}", "select": self._select(include_reference=include_reference), "limit": "1"},
         ) or []
         return self._row_to_job(rows[0]) if rows else None
 
-    def find_idempotent(self, client_ip: str, key: str) -> Optional[Job]:
+    def get_metadata(self, job_id: str) -> Optional[Job]:
+        """Read status without transferring temporary audio blobs."""
+        return self.get(job_id, include_reference=False)
+
+    def find_idempotent(self, client_ip: str, key: str, *, include_reference: bool = True) -> Optional[Job]:
         rows = self._request(
             "GET",
             f"/rest/v1/{self._table}",
             query={
                 "client_ip": f"eq.{client_ip}",
                 "idempotency_key": f"eq.{key}",
-                "select": "*",
+                "select": self._select(include_reference=include_reference),
                 "limit": "1",
             },
         ) or []
         return self._row_to_job(rows[0]) if rows else None
+
+    def find_idempotent_metadata(self, client_ip: str, key: str) -> Optional[Job]:
+        return self.find_idempotent(client_ip, key, include_reference=False)
 
     def list_active(self) -> list[Job]:
         # Filtering in SQL keeps the startup recovery bounded to unfinished
@@ -252,9 +303,98 @@ class SupabaseCloneStore:
         rows = self._request(
             "GET",
             f"/rest/v1/{self._table}",
-            query={"status": status, "order": "created_at.asc", "select": "*"},
+            query={"status": status, "order": "created_at.asc", "select": self._select(include_reference=True)},
         ) or []
         return [self._row_to_job(row) for row in rows]
+
+    def claim_next(self, worker_token: str, lease_seconds: int) -> Optional[Job]:
+        """Atomically claim the oldest queued or expired processing row.
+
+        The database function uses ``FOR UPDATE SKIP LOCKED`` so two daemon
+        instances cannot execute the same row. A processing row without a
+        lease is recoverable only after the legacy lease interval has elapsed.
+        """
+        if not worker_token:
+            raise ValueError("A worker claim token is required")
+        rows = self._request(
+            "POST",
+            "/rest/v1/rpc/claim_freevoice_clone_job",
+            payload={
+                "p_worker_token": worker_token,
+                "p_lease_seconds": max(60, int(lease_seconds)),
+                "p_now": time.time(),
+            },
+            prefer="return=representation",
+            timeout=max(self._timeout, 60.0),
+        ) or []
+        if not rows:
+            return None
+        claimed = self._row_to_job(rows[0])
+        claimed.claim_lease_seconds = max(60, int(lease_seconds))
+        return claimed
+
+    def heartbeat(self, job: Job, lease_seconds: int) -> None:
+        """Renew one claimed row without rewriting its request or audio."""
+        if not job.claim_token:
+            return
+        expires_at = time.time() + max(60, int(lease_seconds))
+        with job._claim_lock:
+            rows = self._request(
+                "PATCH",
+                f"/rest/v1/{self._table}",
+                payload={
+                    "claim_expires_at": self._iso(expires_at),
+                    "updated_at": time.time(),
+                },
+                query={
+                    "id": f"eq.{job.job_id}",
+                    "claim_token": f"eq.{job.claim_token}",
+                    "select": "id",
+                },
+                prefer="return=representation",
+            ) or []
+            if not rows:
+                raise CloneClaimLostError("The durable clone claim was lost.")
+            job.claim_expires_at = expires_at
+
+    def worker_heartbeat(
+        self,
+        worker_id: str,
+        *,
+        state: str,
+        model_ready: bool,
+        error: Optional[str] = None,
+    ) -> None:
+        """Publish liveness for the API without exposing infrastructure details."""
+        now = time.time()
+        self._request(
+            "POST",
+            "/rest/v1/freevoice_clone_worker_status",
+            payload={
+                "id": worker_id,
+                "heartbeat_at": now,
+                "state": state,
+                "model_ready": bool(model_ready),
+                "error": error,
+                "updated_at": now,
+            },
+            prefer="resolution=merge-duplicates,return=minimal",
+        )
+
+    def worker_ready(self, max_age_seconds: float = 20.0) -> bool:
+        """Return true only for a fresh heartbeat from a ready daemon."""
+        rows = self._request(
+            "GET",
+            "/rest/v1/freevoice_clone_worker_status",
+            query={
+                "state": "eq.ready",
+                "model_ready": "eq.true",
+                "heartbeat_at": f"gt.{time.time() - max_age_seconds}",
+                "select": "id",
+                "limit": "1",
+            },
+        ) or []
+        return bool(rows)
 
     def create(self, job: Job) -> Optional[Job]:
         """Insert a job, or return the winner of an idempotency race."""
@@ -289,18 +429,31 @@ class SupabaseCloneStore:
 
     def update(self, job: Job) -> None:
         payload = self._metadata(job)
-        self._request(
-            "PATCH",
-            f"/rest/v1/{self._table}",
-            payload=payload,
-            query={"id": f"eq.{job.job_id}"},
-            prefer="return=minimal",
-            timeout=max(self._timeout, 60.0) if job.audio_data is not None else self._timeout,
-        )
-        if job.audio_data is not None:
-            # The database now owns a durable copy; do not retain a second
-            # large bytes object in the in-memory job.
-            job.audio_data = None
+        terminal = job.status in (JobStatus.COMPLETED, JobStatus.FAILED)
+        with job._claim_lock:
+            query: dict[str, str] = {"id": f"eq.{job.job_id}", "select": "id"}
+            if job.claim_token:
+                # A stale worker must never overwrite a newer claim or a
+                # terminal row written by its replacement.
+                query["claim_token"] = f"eq.{job.claim_token}"
+            rows = self._request(
+                "PATCH",
+                f"/rest/v1/{self._table}",
+                payload=payload,
+                query=query,
+                prefer="return=representation",
+                timeout=max(self._timeout, 60.0) if job.audio_data is not None else self._timeout,
+            ) or []
+            if job.claim_token and not rows:
+                raise CloneClaimLostError("The durable clone claim was lost.")
+            if job.audio_data is not None:
+                # The database now owns a durable copy; do not retain a second
+                # large bytes object in the in-memory job.
+                job.audio_data = None
+            if terminal:
+                job.claim_token = None
+                job.claim_expires_at = None
+            job._claims_reset = False
 
     def audio(self, job_id: str) -> Optional[bytes]:
         rows = self._request(

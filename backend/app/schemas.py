@@ -86,6 +86,7 @@ class HealthResponse(BaseModel):
     model_ready: bool
     model_state: str
     model_error: str | None = None
+    clone_worker_ready: bool | None = None
     backend: str
     runtime: str
     uptime_seconds: float

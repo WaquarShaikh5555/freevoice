@@ -57,6 +57,13 @@ class Job:
     # A recovered job gets a fresh queue-wait window without changing its
     # original creation timestamp. This is intentionally not a public field.
     queue_wait_started_at: Optional[float] = field(default=None, repr=False)
+    # Continuous durable workers claim rows with a lease. These values are
+    # internal coordination metadata and are never exposed in job payloads.
+    claim_token: Optional[str] = field(default=None, repr=False)
+    claim_expires_at: Optional[float] = field(default=None, repr=False)
+    claim_lease_seconds: int = field(default=300, repr=False)
+    _claims_reset: bool = field(default=False, repr=False)
+    _claim_lock: Any = field(default_factory=threading.Lock, repr=False)
 
     # Progress is metadata, not a second source of job status. The worker and
     # HTTP threads can read it while inference is running on the worker.
@@ -182,6 +189,15 @@ class JobQueue:
             # metadata and must never adopt executable work for it.
             job.reference_audio = None
             return job
+        if (
+            job.status in (JobStatus.QUEUED, JobStatus.PROCESSING)
+            and job.claim_token
+            and job.claim_expires_at is not None
+            and job.claim_expires_at > time.time()
+        ):
+            # A continuous daemon owns this fresh lease. A local queue must
+            # not adopt and execute the same row during a mixed-mode rollout.
+            return job
         with self._lock:
             existing = self._jobs.get(job.job_id)
             if existing is not None:
@@ -273,7 +289,11 @@ class JobQueue:
         # A durable idempotency lookup is required before creating a new row;
         # the in-memory check below remains the fast path during normal life.
         if self._persistence is not None and mode == "clone" and idempotency_key:
-            existing = self._persistence.find_idempotent(client_ip, idempotency_key)
+            metadata_lookup = getattr(self._persistence, "find_idempotent_metadata", None)
+            if mode in self._external_modes and callable(metadata_lookup):
+                existing = metadata_lookup(client_ip, idempotency_key)
+            else:
+                existing = self._persistence.find_idempotent(client_ip, idempotency_key)
             if existing is not None:
                 if existing.request_fingerprint != request_fingerprint:
                     raise IdempotencyConflictError(
@@ -366,7 +386,13 @@ class JobQueue:
         if self._persistence is not None:
             # The row may have been written by a previous process. Loading it
             # here also makes status/audio URLs survive container restarts.
-            job = self._persistence.get(job_id)
+            metadata_lookup = getattr(self._persistence, "get_metadata", None)
+            if self._external_modes and callable(metadata_lookup):
+                # External status polls must not transfer the reference blob.
+                # The daemon uses the full recovery query when it claims a row.
+                job = metadata_lookup(job_id)
+            else:
+                job = self._persistence.get(job_id)
             if job is not None:
                 if self._external(job):
                     job.reference_audio = None

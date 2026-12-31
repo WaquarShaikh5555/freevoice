@@ -39,7 +39,11 @@ synthesis = SynthesisService(manager, store, job_store=job_store)
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     store.start()
-    manager.start()
+    # The external MOSS web deployment is a clone submission façade. Loading
+    # another full ONNX runtime in every stateless function would recreate the
+    # cold-start problem; the continuous daemon owns that runtime instead.
+    if not synthesis.external_clone_worker:
+        manager.start()
     synthesis.start()
     try:
         yield
@@ -113,14 +117,23 @@ def _job_or_404(job_id: str):
     return job
 
 
+def _clone_worker_ready() -> bool:
+    if not synthesis.external_clone_worker or synthesis.job_store is None:
+        return False
+    return synthesis.clone_worker_ready()
+
+
 @app.get("/health", response_model=HealthResponse)
 def health() -> HealthResponse:
     snapshot = manager.snapshot()
+    clone_worker_ready = _clone_worker_ready()
+    model_ready = bool(snapshot["ready"] or clone_worker_ready)
     return HealthResponse(
-        status="ok" if snapshot["ready"] else "degraded",
-        model_ready=bool(snapshot["ready"]),
-        model_state=snapshot["state"],
-        model_error=snapshot["error"],
+        status="ok" if model_ready else "degraded",
+        model_ready=model_ready,
+        model_state="ready" if clone_worker_ready and not snapshot["ready"] else snapshot["state"],
+        model_error=None if clone_worker_ready else snapshot["error"],
+        clone_worker_ready=clone_worker_ready or None,
         backend="fastapi",
         runtime=_manager_value("runtime_name", "MOSS-TTS-Nano ONNX CPU"),
         uptime_seconds=max(0.0, time.time() - STARTED_AT),
@@ -149,6 +162,7 @@ def capabilities() -> CapabilitiesResponse:
     snapshot = manager.snapshot()
     voices = [_voice_info(item) for item in manager.voices()] if snapshot["ready"] else []
     engine = _manager_value("engine", "moss")
+    clone_worker_ready = _clone_worker_ready()
     language_codes = _manager_value("supported_languages", None)
     if language_codes is None:
         language_codes = list(SUPPORTED_LANGUAGES)
@@ -159,12 +173,10 @@ def capabilities() -> CapabilitiesResponse:
             "engine": engine,
             "state": snapshot["state"],
             "ready": bool(snapshot["ready"]),
-            # A dedicated clone API can be ready for submissions even while
-            # its request-scoped local model is still loading. The continuous
-            # worker owns actual inference and recovery.
-            "clone_worker_ready": bool(
-                settings.external_clone_worker and getattr(manager, "engine", "moss") == "moss"
-            ),
+            # This is a fresh daemon heartbeat, not a configuration flag.
+            # The request-scoped web process does not load MOSS in external
+            # mode, so local readiness alone cannot authorize clone submission.
+            "clone_worker_ready": clone_worker_ready,
             "error": snapshot["error"],
         },
         languages=[
@@ -178,7 +190,13 @@ def capabilities() -> CapabilitiesResponse:
             else "automatic from text; the selector validates the requested language"
         ),
         audio_formats=sorted(validation.ALLOWED_EXTENSIONS),
-        modes=["tts"] if engine == "kokoro" else ["tts", "clone"],
+        modes=(
+            ["tts"]
+            if engine == "kokoro"
+            else ["clone"]
+            if synthesis.external_clone_worker
+            else ["tts", "clone"]
+        ),
         voices=voices,
         limits={
             "max_text_chars": settings.max_text_chars,

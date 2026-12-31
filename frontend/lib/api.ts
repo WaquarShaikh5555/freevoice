@@ -83,5 +83,6 @@ export type Health = {
   model_ready: boolean;
   model_state: string;
   model_error?: string | null;
+  clone_worker_ready?: boolean | null;
   queue: { queued: number; processing: number; max_queue: number };
 };

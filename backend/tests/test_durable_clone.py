@@ -8,6 +8,7 @@ from pathlib import Path
 
 from app.services.file_store import FileStore
 from app.services.job_queue import IdempotencyConflictError, Job, JobStatus
+from app.services.supabase_job_store import CloneClaimLostError
 from app.services.synthesis import SynthesisService
 import app.main as main
 
@@ -18,6 +19,7 @@ from .test_api import wait_for_job
 def _copy_job(job: Job) -> Job:
     cloned = copy.copy(job)
     cloned._progress_lock = threading.Lock()
+    cloned._claim_lock = threading.Lock()
     cloned.work = None
     cloned.cleanup = None
     cloned.audio_data = None
@@ -32,9 +34,32 @@ class MemoryJobStore:
         self.rows: dict[str, Job] = {}
         self.references: dict[str, bytes | None] = {}
         self.audio_blobs: dict[str, bytes] = {}
+        self.worker_heartbeats: dict[str, dict] = {}
+        self.worker_is_ready = True
+        self._lock = threading.RLock()
 
     def ping(self) -> None:
         return None
+
+    def worker_ready(self, max_age_seconds: float = 20.0) -> bool:
+        if not self.worker_is_ready:
+            return False
+        cutoff = time.time() - max_age_seconds
+        return any(
+            item.get("state") == "ready"
+            and item.get("model_ready") is True
+            and float(item.get("heartbeat_at") or 0) >= cutoff
+            for item in self.worker_heartbeats.values()
+        ) or not self.worker_heartbeats
+
+    def worker_heartbeat(self, worker_id: str, *, state: str, model_ready: bool, error=None) -> None:
+        now = time.time()
+        self.worker_heartbeats[worker_id] = {
+            "state": state,
+            "model_ready": model_ready,
+            "error": error,
+            "heartbeat_at": now,
+        }
 
     def create(self, job: Job) -> Job | None:
         if job.idempotency_key:
@@ -52,17 +77,27 @@ class MemoryJobStore:
         return None
 
     def update(self, job: Job) -> None:
-        stored = _copy_job(job)
-        active = job.status in (JobStatus.QUEUED, JobStatus.PROCESSING)
-        stored.reference_audio = self.references.get(job.job_id) if active else None
-        self.rows[job.job_id] = stored
-        if active:
-            self.references[job.job_id] = stored.reference_audio
-        else:
-            self.references[job.job_id] = None
-        if job.audio_data is not None:
-            self.audio_blobs[job.job_id] = job.audio_data
-            job.audio_data = None
+        with self._lock:
+            current = self.rows.get(job.job_id)
+            if job.claim_token and current is not None and current.claim_token != job.claim_token:
+                raise CloneClaimLostError("claim lost")
+            stored = _copy_job(job)
+            active = job.status in (JobStatus.QUEUED, JobStatus.PROCESSING)
+            stored.reference_audio = self.references.get(job.job_id) if active else None
+            stored.claim_token = job.claim_token if active else None
+            stored.claim_expires_at = job.claim_expires_at if active else None
+            self.rows[job.job_id] = stored
+            if active:
+                self.references[job.job_id] = stored.reference_audio
+            else:
+                self.references[job.job_id] = None
+            if job.audio_data is not None:
+                self.audio_blobs[job.job_id] = job.audio_data
+                job.audio_data = None
+            if not active:
+                job.claim_token = None
+                job.claim_expires_at = None
+            job._claims_reset = False
 
     def get(self, job_id: str) -> Job | None:
         job = self.rows.get(job_id)
@@ -81,6 +116,42 @@ class MemoryJobStore:
 
     def list_active(self) -> list[Job]:
         return [self.get(job_id) for job_id, job in self.rows.items() if job.status in (JobStatus.QUEUED, JobStatus.PROCESSING)]  # type: ignore[misc]
+
+    def claim_next(self, worker_token: str, lease_seconds: int) -> Job | None:
+        with self._lock:
+            now = time.time()
+            candidates = [
+                job for job in self.rows.values()
+                if job.status in (JobStatus.QUEUED, JobStatus.PROCESSING)
+                and (
+                    job.status == JobStatus.QUEUED
+                    or job.claim_expires_at is not None and job.claim_expires_at <= now
+                    or job.claim_expires_at is None
+                    and (job.started_at is None or job.started_at <= now - lease_seconds)
+                )
+            ]
+            if not candidates:
+                return None
+            claimed = min(candidates, key=lambda item: item.created_at)
+            claimed.status = JobStatus.PROCESSING
+            claimed.started_at = now
+            claimed.finished_at = None
+            claimed.error = None
+            claimed.claim_token = worker_token
+            claimed.claim_expires_at = now + lease_seconds
+            claimed.claim_lease_seconds = lease_seconds
+            claimed.progress_stage = "preparing"
+            claimed.progress_message = "Starting speech generation."
+            claimed.progress_percent = 0.0
+            return self.get(claimed.job_id)
+
+    def heartbeat(self, job: Job, lease_seconds: int) -> None:
+        with self._lock:
+            current = self.rows.get(job.job_id)
+            if current is None or current.claim_token != job.claim_token:
+                raise CloneClaimLostError("claim lost")
+            job.claim_expires_at = time.time() + lease_seconds
+            current.claim_expires_at = job.claim_expires_at
 
     def audio(self, job_id: str) -> bytes | None:
         return self.audio_blobs.get(job_id)
