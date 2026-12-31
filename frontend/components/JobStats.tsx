@@ -3,7 +3,7 @@ import { formatBytes, formatDuration } from '@/lib/audio';
 import { ProgressBar } from './ProgressBar';
 
 function formatElapsed(value: number | null | undefined): string {
-  if (value == null || !Number.isFinite(value)) return 'Waiting for update';
+  if (value == null || !Number.isFinite(value)) return 'Unavailable';
   if (value < 60) return `${value.toFixed(1)}s`;
   return formatDuration(value);
 }
@@ -36,7 +36,7 @@ export function JobStats({ job, submitting = false, queueWaitLimitSeconds }: { j
         ? 'border-red-900/60 bg-red-950/20 text-red-200'
         : 'border-line bg-panel text-muted';
   const queueMessage = job.queue_ahead == null
-    ? 'Checking the real queue position…'
+    ? 'Queue position is unavailable from this backend.'
     : job.queue_ahead === 0
       ? 'Next in line for the single CPU worker.'
       : `${job.queue_ahead} job${job.queue_ahead === 1 ? '' : 's'} ahead of you. Your position updates automatically.`;
@@ -79,6 +79,10 @@ export function JobStats({ job, submitting = false, queueWaitLimitSeconds }: { j
         </span>
       </div>
 
+      <p className="mt-3 break-all text-[10px] leading-4 text-muted">
+        Job ID <code className="ml-1 font-mono text-[#c5cbd0]">{job.job_id}</code>
+      </p>
+
       {showProgress && <ProgressBar value={progressValue} label={progressMessage} testId="generation-progress" />}
 
       <dl className="mt-4 grid grid-cols-2 gap-2">
@@ -118,6 +122,13 @@ export function JobStats({ job, submitting = false, queueWaitLimitSeconds }: { j
       {!submitting && job.status === 'queued' && (
         <p className="mt-4 text-xs leading-5 text-muted">
           {queueMessage}{queueWaitLimitSeconds != null ? ` The server marks jobs failed after ${queueWaitLimitSeconds}s waiting.` : ''}
+        </p>
+      )}
+      {!submitting && active && (
+        <p className="mt-4 text-xs leading-5 text-muted">
+          {typeof job.eta_seconds === 'number' && Number.isFinite(job.eta_seconds)
+            ? `Estimated remaining time: ${formatDuration(Math.max(0, job.eta_seconds))}. This is a backend-supplied estimate.`
+            : 'ETA unavailable; no reliable completion estimate was supplied by the backend.'}
         </p>
       )}
       {!submitting && job.status === 'processing' && job.total_chunks == null && (

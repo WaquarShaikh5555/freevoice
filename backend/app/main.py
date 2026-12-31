@@ -15,7 +15,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 
 from app.config import settings
 from app.inference.model_manager import ModelManager
@@ -23,6 +23,7 @@ from app.schemas import SUPPORTED_LANGUAGES, CapabilitiesResponse, HealthRespons
 from app.services import validation
 from app.services.file_store import FileStore
 from app.services.job_queue import IdempotencyConflictError, QueueFullError
+from app.services.supabase_job_store import from_settings
 from app.services.synthesis import GenerationError, SynthesisService
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -31,14 +32,15 @@ STARTED_AT = time.time()
 
 manager = ModelManager()
 store = FileStore(settings.tmp_dir, settings.job_ttl_seconds, settings.cleanup_interval_seconds)
-synthesis = SynthesisService(manager, store)
+job_store = from_settings(settings)
+synthesis = SynthesisService(manager, store, job_store=job_store)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     store.start()
-    synthesis.start()
     manager.start()
+    synthesis.start()
     try:
         yield
     finally:
@@ -95,7 +97,7 @@ def _idempotency_key(request: Request) -> str | None:
 
 def _as_http_error(exc: GenerationError) -> HTTPException:
     message = str(exc)
-    if "not ready" in message.lower() or "model is not ready" in message.lower():
+    if "not ready" in message.lower() or "model is not ready" in message.lower() or "storage" in message.lower():
         return HTTPException(status_code=503, detail=message)
     return HTTPException(status_code=400, detail=message)
 
@@ -270,16 +272,16 @@ def job_status(job_id: str):
 @app.get("/audio/{job_id}")
 def generated_audio(job_id: str):
     job = _job_or_404(job_id)
-    if job.status.value != "completed" or not job.audio_path:
+    if job.status.value != "completed":
         raise HTTPException(status_code=404, detail="Audio is not available for this job.")
-    path = Path(job.audio_path)
-    if not store.exists(path):
-        raise HTTPException(status_code=404, detail="Audio has expired or is unavailable.")
-    return FileResponse(
-        path,
-        media_type="audio/wav",
-        headers={
-            "Cache-Control": "private, no-store",
-            "Content-Disposition": f'inline; filename="freevoice-{job.job_id}.wav"',
-        },
-    )
+    headers = {
+        "Cache-Control": "private, no-store",
+        "Content-Disposition": f'inline; filename="freevoice-{job.job_id}.wav"',
+    }
+    if job.audio_path and store.exists(Path(job.audio_path)):
+        return FileResponse(Path(job.audio_path), media_type="audio/wav", headers=headers)
+    if synthesis.job_store is not None:
+        audio = synthesis.job_store.audio(job.job_id)
+        if audio:
+            return Response(content=audio, media_type="audio/wav", headers=headers)
+    raise HTTPException(status_code=404, detail="Audio has expired or is unavailable.")

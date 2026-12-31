@@ -19,6 +19,7 @@ from app.progress import progress_scope, report_progress
 from app.inference.model_manager import ModelManager, ModelUnavailable
 from app.services.file_store import FileStore
 from app.services.job_queue import Job, JobQueue, JobStatus
+from app.services.supabase_job_store import SupabaseCloneStore, SupabaseJobStoreError
 from app.services import validation
 
 logger = logging.getLogger("freevoice.synthesis")
@@ -40,18 +41,34 @@ def _request_fingerprint(payload: dict) -> str:
 
 
 class SynthesisService:
-    def __init__(self, manager: ModelManager, store: FileStore) -> None:
+    def __init__(
+        self,
+        manager: ModelManager,
+        store: FileStore,
+        job_store: Optional[SupabaseCloneStore] = None,
+    ) -> None:
         self.manager = manager
         self.store = store
+        self.job_store = job_store
+        self.storage_available = job_store is None
         self.queue = JobQueue(
             max_queue=settings.max_queue,
             max_active_per_ip=settings.max_active_per_ip,
             worker_fn=self._run_job,
             retention_seconds=settings.job_ttl_seconds,
             max_queue_wait_seconds=settings.max_queue_wait_seconds,
+            persistence=job_store,
+            job_loader=self._restore_job,
         )
 
     def start(self) -> None:
+        if self.job_store is not None:
+            try:
+                self.job_store.ping()
+                self.storage_available = True
+            except Exception:
+                self.storage_available = False
+                logger.exception("Durable clone storage is unavailable")
         self.queue.start()
 
     def stop(self) -> None:
@@ -69,6 +86,64 @@ class SynthesisService:
         voices = runtime.list_builtin_voices()
         if not any(str(item.get("voice")) == voice for item in voices):
             raise GenerationError(f"Unknown built-in voice '{voice}'. Choose a voice from /voices.")
+
+    def _ensure_clone_storage(self) -> None:
+        if self.job_store is None:
+            return
+        if self.storage_available:
+            return
+        try:
+            self.job_store.ping()
+            self.storage_available = True
+        except Exception as exc:
+            raise GenerationError(
+                "Durable clone storage is unavailable. Please try again later; ordinary TTS is unaffected."
+            ) from exc
+
+    def _restore_job(self, job: Job) -> None:
+        """Rebuild a recovered clone from its temporary durable reference."""
+        if job.status not in (JobStatus.QUEUED, JobStatus.PROCESSING):
+            return
+        request = job.request or {}
+        reference = job.reference_audio
+        if not request.get("text") or reference is None:
+            raise GenerationError("The temporary reference recording is unavailable.")
+        path = self.store.save_upload(reference, "reference.wav")
+        self.store.protect(path)
+        # The database still owns the reference until this job reaches a
+        # terminal state. The local copy is only for the ONNX loader.
+        job.reference_audio = None
+
+        def work() -> dict:
+            wait_ready = getattr(self.manager, "wait_ready", None)
+            if callable(wait_ready) and not wait_ready(timeout=settings.max_queue_wait_seconds):
+                raise GenerationError(
+                    "The model is not ready after the backend restart. Please try again."
+                )
+            return self._generate(
+                text=str(request["text"]),
+                language=str(request.get("language") or job.language or "en"),
+                voice=None,
+                reference_path=path,
+                reference_transcript=str(request.get("reference_transcript") or ""),
+            )
+
+        job.work = work
+        job.cleanup = lambda: (self.store.delete(path), self.store.release(path))
+        job.status = JobStatus.QUEUED
+        job.started_at = None
+        job.finished_at = None
+        job.error = None
+        job.audio_path = None
+        job.audio_data = None
+        job.update_progress({
+            "stage": "queued",
+            "message": "Resuming after a backend restart.",
+            "percent": 0.0,
+            "current_chunk": 0,
+            "total_chunks": None,
+            "completed_chunks": 0,
+        })
 
     def submit_tts(
         self,
@@ -149,9 +224,11 @@ class SynthesisService:
             if not audio_check.ok:
                 raise GenerationError(audio_check.error or "Invalid reference audio.")
             try:
-                reference_hash = hashlib.sha256(reference_path.read_bytes()).hexdigest()
+                reference_bytes = reference_path.read_bytes()
+                reference_hash = hashlib.sha256(reference_bytes).hexdigest()
             except OSError as exc:
                 raise GenerationError("Reference audio could not be read.") from exc
+            self._ensure_clone_storage()
             request_fingerprint = _request_fingerprint(
                 {
                     "text": text,
@@ -177,15 +254,28 @@ class SynthesisService:
                     reference_transcript=reference_transcript,
                 )
 
-            job = self.queue.enqueue(
-                mode="clone",
-                client_ip=client_ip,
-                work=work,
-                language=language,
-                cleanup=lambda: self.store.delete(reference_path),
-                idempotency_key=idempotency_key,
-                request_fingerprint=request_fingerprint,
-            )
+            durable_request = {
+                "text": text,
+                "language": language,
+                "reference_transcript": reference_transcript,
+                "reference_sha256": reference_hash,
+            }
+            try:
+                job = self.queue.enqueue(
+                    mode="clone",
+                    client_ip=client_ip,
+                    work=work,
+                    language=language,
+                    cleanup=lambda: self.store.delete(reference_path),
+                    idempotency_key=idempotency_key,
+                    request_fingerprint=request_fingerprint,
+                    request=durable_request if self.job_store is not None else None,
+                    reference_audio=reference_bytes if self.job_store is not None else None,
+                )
+            except SupabaseJobStoreError as exc:
+                raise GenerationError(
+                    "Durable clone storage could not save this request. Please try again later."
+                ) from exc
             if job.work is not work:
                 # The queue returned an existing job for this key. The newly
                 # uploaded reference is not used by that job and must be removed.
@@ -301,10 +391,24 @@ class SynthesisService:
     def _run_job(self, job: Job) -> None:
         try:
             # The runtime reports through this worker-thread-local channel.
-            # This keeps the public synthesize() signatures backward compatible.
-            with progress_scope(job.update_progress):
+            # Progress writes are best-effort and throttled by the queue; the
+            # final status/write is forced below.
+            def report(update: dict[str, object]) -> None:
+                job.update_progress(update)
+                try:
+                    self.queue.persist(job)
+                except Exception:
+                    logger.exception("Could not persist progress for %s", job.job_id)
+
+            with progress_scope(report):
                 result = job.work()  # type: ignore[misc]
-            job.audio_path = str(result["audio_path"])
+            audio_path = Path(result["audio_path"])
+            job.audio_path = str(audio_path)
+            job.audio_bytes = audio_path.stat().st_size
+            if self.job_store is not None:
+                # Save the actual WAV, not a placeholder or a local path that
+                # disappears with the container filesystem.
+                job.audio_data = audio_path.read_bytes()
             job.duration_seconds = float(result["duration_seconds"])
             job.sample_rate = int(result["sample_rate"])
             job.status = JobStatus.COMPLETED
@@ -329,6 +433,28 @@ class SynthesisService:
                     "message": "Generation failed. No audio was produced.",
                     "percent": None,
                 })
+            try:
+                self.queue.persist(job, force=True)
+            except Exception:
+                logger.exception("Could not save final job state for %s", job.job_id)
+                if job.status == JobStatus.COMPLETED:
+                    # Never report a completed clone whose only audio copy is
+                    # on an ephemeral filesystem. Make the failure explicit.
+                    job.status = JobStatus.FAILED
+                    job.error = "The generated audio could not be saved. Please try again."
+                    job.audio_path = None
+                    job.audio_bytes = None
+                    job.audio_data = None
+                    job.finished_at = time.time()
+                    job.update_progress({
+                        "stage": "failed",
+                        "message": job.error,
+                        "percent": None,
+                    })
+                    try:
+                        self.queue.persist(job, force=True)
+                    except Exception:
+                        logger.exception("Could not persist audio-save failure for %s", job.job_id)
 
     def job_payload(self, job: Job) -> dict:
         now = time.time()
@@ -341,13 +467,19 @@ class SynthesisService:
         if job.started_at is not None and (finished or job.status == JobStatus.PROCESSING):
             processing = max(0.0, end - job.started_at) if finished else max(0.0, now - job.started_at)
 
-        audio_bytes = None
+        audio_bytes = job.audio_bytes if job.status == JobStatus.COMPLETED else None
+        local_audio = False
         if job.status == JobStatus.COMPLETED and job.audio_path:
             try:
                 audio_bytes = Path(job.audio_path).stat().st_size
+                local_audio = True
             except OSError:
-                # The expiry reaper may remove an old completed job's file.
+                # The expiry reaper may remove a local copy. A durable clone
+                # can still serve its Supabase audio blob in that case.
                 pass
+        audio_available = job.status == JobStatus.COMPLETED and (
+            local_audio or audio_bytes is not None
+        )
 
         return {
             "job_id": job.job_id,
@@ -359,7 +491,7 @@ class SynthesisService:
             "started_at": job.started_at,
             "finished_at": job.finished_at,
             "error": job.error,
-            "audio_url": f"/audio/{job.job_id}" if job.status == JobStatus.COMPLETED else None,
+            "audio_url": f"/audio/{job.job_id}" if audio_available else None,
             "duration_seconds": job.duration_seconds,
             "sample_rate": job.sample_rate,
             "queue_position": queue_stats.get("queue_position"),

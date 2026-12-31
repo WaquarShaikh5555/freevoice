@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { API_BASE, CLONE_API_BASE, apiRequest, type Capabilities, type Job, type Voice } from '@/lib/api';
+import { API_BASE, CLONE_API_BASE, ApiError, apiRequest, type Capabilities, type Job, type Voice } from '@/lib/api';
 import { AudioPlayer } from './AudioPlayer';
 import { JobStats } from './JobStats';
 import { ProgressBar } from './ProgressBar';
@@ -99,13 +99,30 @@ export function Studio({ mode }: { mode: Mode }) {
         setStatusError('');
       } catch (cause) {
         if (!cancelled) {
-          consecutiveErrors += 1;
-          const timedOut = cause instanceof Error && cause.name === 'AbortError';
-          setStatusError(timedOut
-            ? 'Status check timed out. The job may still be running; retrying automatically.'
-            : cause instanceof Error
-              ? cause.message
-              : 'Could not check the job status. Retrying automatically.');
+          const notFound = cause instanceof ApiError && cause.status === 404;
+          if (notFound) {
+            // A durable job can expire or an older backend can lose its
+            // in-memory row on restart. Stop polling rather than saying it is
+            // still running, and leave a useful new-generation action.
+            terminal = true;
+            consecutiveErrors = 0;
+            setJob((current) => current && current.job_id === jobId
+              ? {
+                  ...current,
+                  status: 'failed',
+                  error: 'This job is no longer available. It may have expired or was interrupted by a backend restart. Start a new generation; your inputs are still here.',
+                }
+              : current);
+            setStatusError(`Job ${jobId} was not found. It is not possible to confirm that it is still running.`);
+          } else {
+            consecutiveErrors += 1;
+            const timedOut = cause instanceof Error && cause.name === 'AbortError';
+            setStatusError(timedOut
+              ? 'Status check timed out. The last known state is shown; retrying automatically.'
+              : cause instanceof Error
+                ? `${cause.message} Retrying the status check.`
+                : 'Could not check the job status. Retrying automatically.');
+          }
         }
       } finally {
         if (requestTimeout !== null) {
@@ -204,8 +221,14 @@ export function Studio({ mode }: { mode: Mode }) {
   };
 
   const retryStatus = () => {
-    if (!job) return;
     setStatusError('');
+    if (!job || job.status === 'failed' || job.status === 'completed') {
+      // A 404 is terminal from the UI's perspective. Reuse the same submission
+      // key when the request is still unsettled; a terminal job gets a fresh
+      // key inside generate(), so this cannot silently duplicate a finished job.
+      void generate();
+      return;
+    }
     // Restart the same polling loop and abort any request that is stuck.
     setStatusRetry((value) => value + 1);
   };
@@ -351,7 +374,7 @@ export function Studio({ mode }: { mode: Mode }) {
                         : 'Processing on CPU'}
                   </p>
                   <p className="mt-1 text-xs leading-5 text-muted">
-                    {job ? 'Live queue and timing stats are updating in Output.' : 'Waiting for the backend to accept your request…'}
+                    {job ? 'Backend queue and timing values appear here when available.' : 'Waiting for the backend to accept your request…'}
                   </p>
                   {!job && (
                     <ProgressBar
@@ -383,7 +406,13 @@ export function Studio({ mode }: { mode: Mode }) {
               </div>
             )}
             {job?.status === 'completed' ? (
-              <AudioPlayer job={job} />
+              job.audio_url ? <AudioPlayer job={job} /> : (
+                <div role="alert" className="rounded-xl border border-amber-900/60 bg-amber-950/20 p-4 text-sm text-amber-100">
+                  <p className="font-medium">The generated audio is no longer available.</p>
+                  <p className="mt-2 leading-5">It may have passed its retention period. Your inputs are saved; start a new generation to create a fresh WAV.</p>
+                  <button type="button" className="btn-secondary mt-4 !py-2" onClick={generate} disabled={submitting}>Generate again</button>
+                </div>
+              )
             ) : job?.status === 'failed' ? (
               <div role="alert" className="rounded-xl border border-red-900/60 bg-red-950/20 p-4 text-sm text-red-200">
                 <p className="font-medium">Generation failed</p>
@@ -406,9 +435,11 @@ export function Studio({ mode }: { mode: Mode }) {
             ) : null}
             {statusError && (
               <div role="alert" className="mt-4 rounded-lg border border-amber-900/60 bg-amber-950/20 p-3 text-xs text-amber-100">
-                <p>{statusError}</p>
-                <p className="mt-1 leading-5 text-amber-200/80">Your inputs are saved. You can retry the status check without starting a duplicate job.</p>
-                <button type="button" className="mt-2 underline underline-offset-4" onClick={retryStatus}>Check status again</button>
+                <p className="break-words">{statusError}</p>
+                <p className="mt-1 leading-5 text-amber-200/80">Your inputs are saved. Retry the status check without starting a duplicate job when one is still active.</p>
+                <button type="button" className="mt-2 underline underline-offset-4" onClick={retryStatus}>
+                  {job && (job.status === 'queued' || job.status === 'processing') ? 'Check status again' : 'Retry request'}
+                </button>
               </div>
             )}
             {error && <p role="alert" className="mt-4 rounded-lg border border-red-900/60 bg-red-950/20 p-3 text-sm leading-5 text-red-200">{error}</p>}

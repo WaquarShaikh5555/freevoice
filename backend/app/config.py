@@ -78,6 +78,13 @@ class Settings:
     job_ttl_seconds: int = field(default_factory=lambda: _env_int("JOB_TTL_SECONDS", 3600))
     cleanup_interval_seconds: int = field(default_factory=lambda: _env_int("CLEANUP_INTERVAL_SECONDS", 60))
 
+    # Optional server-side durable journal for clone jobs. Kokoro/TTS does not
+    # require these values; the MOSS deployment sets them to keep status and
+    # generated WAVs available after a container restart.
+    supabase_url: str = field(default_factory=lambda: _env_str("SUPABASE_URL", ""))
+    supabase_service_role_key: str = field(default_factory=lambda: _env_str("SUPABASE_SERVICE_ROLE_KEY", ""))
+    supabase_job_table: str = field(default_factory=lambda: _env_str("SUPABASE_JOB_TABLE", "freevoice_clone_jobs"))
+
     # Request limits (free-tier protection).
     max_text_chars: int = field(default_factory=lambda: _env_int("MAX_TEXT_CHARS", 1000))
     max_upload_mb: float = field(default_factory=lambda: _env_float("MAX_UPLOAD_MB", 10.0))

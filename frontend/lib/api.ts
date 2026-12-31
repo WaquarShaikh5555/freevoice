@@ -9,6 +9,16 @@ export function apiUrl(path: string, base: string = API_BASE): string {
   return `${base.replace(/\/$/, '')}${path.startsWith('/') ? path : `/${path}`}`;
 }
 
+export class ApiError extends Error {
+  status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
 export async function apiRequest<T>(path: string, init?: RequestInit, base: string = API_BASE): Promise<T> {
   const response = await fetch(apiUrl(path, base), {
     ...init,
@@ -24,7 +34,7 @@ export async function apiRequest<T>(path: string, init?: RequestInit, base: stri
       : Array.isArray(rawDetail)
         ? rawDetail.map((item: { msg?: string }) => item.msg || 'Invalid request').join('; ')
         : `Request failed (${response.status})`;
-    throw new Error(detail);
+    throw new ApiError(detail, response.status);
   }
   return data as T;
 }
@@ -48,6 +58,9 @@ export type Job = {
   queue_ahead?: number | null;
   elapsed_seconds?: number | null;
   processing_seconds?: number | null;
+  // Only populated when the backend supplies a real estimate. FreeVoice does
+  // not invent an ETA from an indeterminate progress bar.
+  eta_seconds?: number | null;
   audio_bytes?: number | null;
   progress_stage?: 'queued' | 'preparing' | 'synthesizing' | 'saving' | 'completed' | 'failed' | string;
   progress_message?: string | null;

@@ -12,7 +12,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Protocol
 
 logger = logging.getLogger("freevoice.queue")
 
@@ -45,6 +45,15 @@ class Job:
     # and mode by the queue, and is never exposed in public job payloads.
     idempotency_key: Optional[str] = field(default=None, repr=False)
     request_fingerprint: Optional[str] = field(default=None, repr=False)
+
+    # Internal durable-clone data. These fields are never included in public
+    # payloads. A restored job gets its executable work callback from the
+    # synthesis service; the repository only reconstructs the request data.
+    request: Optional[dict[str, Any]] = field(default=None, repr=False)
+    reference_audio: Optional[bytes] = field(default=None, repr=False)
+    audio_data: Optional[bytes] = field(default=None, repr=False)
+    audio_bytes: Optional[int] = None
+    _last_persist_at: float = field(default=0.0, repr=False)
 
     # Progress is metadata, not a second source of job status. The worker and
     # HTTP threads can read it while inference is running on the worker.
@@ -84,6 +93,18 @@ class Job:
             }
 
 
+class JobPersistence(Protocol):
+    """Optional durable repository used only for clone jobs."""
+
+    def create(self, job: Job) -> Optional[Job]: ...
+    def update(self, job: Job) -> None: ...
+    def get(self, job_id: str) -> Optional[Job]: ...
+    def find_idempotent(self, client_ip: str, key: str) -> Optional[Job]: ...
+    def list_active(self) -> list[Job]: ...
+    def audio(self, job_id: str) -> Optional[bytes]: ...
+    def prune(self, cutoff: float) -> None: ...
+
+
 class JobQueue:
     def __init__(
         self,
@@ -93,12 +114,17 @@ class JobQueue:
         worker_fn: Callable[[Job], None],
         retention_seconds: int = 3600,
         max_queue_wait_seconds: int = 300,
+        persistence: Optional[JobPersistence] = None,
+        job_loader: Optional[Callable[[Job], None]] = None,
     ) -> None:
         self._max_queue = max_queue
         self._max_active_per_ip = max_active_per_ip
         self._worker_fn = worker_fn
         self._retention_seconds = retention_seconds
         self._max_queue_wait_seconds = max_queue_wait_seconds
+        self._persistence = persistence
+        self._job_loader = job_loader
+        self._last_store_prune = 0.0
         self._jobs: dict[str, Job] = {}
         self._order: list[str] = []
         self._lock = threading.Condition()
@@ -106,10 +132,66 @@ class JobQueue:
         self._thread = threading.Thread(target=self._run, name="freevoice-worker", daemon=True)
 
     def start(self) -> None:
+        if self._persistence is not None:
+            try:
+                active_jobs = self._persistence.list_active()
+            except Exception:
+                # Model/API availability must not be hidden by a storage
+                # outage. Clone submission checks storage separately and will
+                # refuse to accept a job that cannot be recovered.
+                logger.exception("Could not list durable clone jobs")
+                active_jobs = []
+            for job in active_jobs:
+                try:
+                    self.restore(job)
+                except Exception:
+                    logger.exception("Could not restore durable clone job %s", job.job_id)
         self._thread.start()
+
+    def persist(self, job: Job, *, force: bool = False) -> None:
+        """Persist clone metadata, throttling observational progress writes."""
+        if self._persistence is None or job.mode != "clone":
+            return
+        now = time.time()
+        if not force and job._last_persist_at and now - job._last_persist_at < 1.0:
+            return
+        self._persistence.update(job)
+        job._last_persist_at = now
+
+    def restore(self, job: Job) -> Job:
+        """Adopt a repository job and reconstruct its executable callback."""
+        if self._persistence is None or job.mode != "clone":
+            return job
+        try:
+            if self._job_loader is not None:
+                self._job_loader(job)
+            elif job.status in (JobStatus.QUEUED, JobStatus.PROCESSING):
+                raise RuntimeError("No clone job recovery callback is configured")
+        except Exception as exc:
+            logger.exception("Clone job recovery failed for %s", job.job_id)
+            job.status = JobStatus.FAILED
+            job.error = "This clone was interrupted and its reference audio is unavailable. Please try again."
+            job.finished_at = time.time()
+            job.update_progress({
+                "stage": "failed",
+                "message": job.error,
+                "percent": None,
+            })
+        with self._lock:
+            existing = self._jobs.get(job.job_id)
+            if existing is not None:
+                return existing
+            self._jobs[job.job_id] = job
+            self._order.append(job.job_id)
+            self._lock.notify_all()
+        # Recovery changes processing jobs back to queued. Persist that state
+        # immediately so another restart cannot lose the recovery decision.
+        self.persist(job, force=True)
+        return job
 
     def stop(self) -> None:
         callbacks: list[Callable[[], None]] = []
+        changed: list[Job] = []
         with self._lock:
             self._stop = True
             for job in self._jobs.values():
@@ -122,9 +204,15 @@ class JobQueue:
                         "message": "Server shutting down; the job was cancelled.",
                         "percent": None,
                     })
+                    changed.append(job)
                     if job.cleanup:
                         callbacks.append(job.cleanup)
             self._lock.notify_all()
+        for job in changed:
+            try:
+                self.persist(job, force=True)
+            except Exception:
+                logger.exception("Could not persist cancelled job %s", job.job_id)
         for callback in callbacks:
             try:
                 callback()
@@ -142,7 +230,21 @@ class JobQueue:
         cleanup: Optional[Callable[[], None]] = None,
         idempotency_key: Optional[str] = None,
         request_fingerprint: Optional[str] = None,
+        request: Optional[dict[str, Any]] = None,
+        reference_audio: Optional[bytes] = None,
     ) -> Job:
+        # A durable idempotency lookup is required before creating a new row;
+        # the in-memory check below remains the fast path during normal life.
+        if self._persistence is not None and mode == "clone" and idempotency_key:
+            existing = self._persistence.find_idempotent(client_ip, idempotency_key)
+            if existing is not None:
+                if existing.request_fingerprint != request_fingerprint:
+                    raise IdempotencyConflictError(
+                        "This idempotency key was already used for a different request. "
+                        "Use a new key for a new generation."
+                    )
+                return self.restore(existing)
+
         with self._lock:
             if self._stop:
                 raise QueueFullError("The server is shutting down. Please try again later.")
@@ -191,7 +293,24 @@ class JobQueue:
                 cleanup=cleanup,
                 idempotency_key=idempotency_key,
                 request_fingerprint=request_fingerprint,
+                request=request,
+                reference_audio=reference_audio,
             )
+            if self._persistence is not None and mode == "clone":
+                # Insert before exposing the job to the worker. If another
+                # process won the same idempotency key, adopt that job instead.
+                existing = self._persistence.create(job)
+                if existing is not None:
+                    if existing.request_fingerprint != request_fingerprint:
+                        raise IdempotencyConflictError(
+                            "This idempotency key was already used for a different request. "
+                            "Use a new key for a new generation."
+                        )
+                    return self.restore(existing)
+                job._last_persist_at = time.time()
+                # The durable row now owns the reference blob. Keeping a second
+                # copy in memory is unnecessary, especially for a 10 MB upload.
+                job.reference_audio = None
             self._jobs[job.job_id] = job
             self._order.append(job.job_id)
             self._lock.notify_all()
@@ -199,7 +318,16 @@ class JobQueue:
 
     def get(self, job_id: str) -> Optional[Job]:
         with self._lock:
-            return self._jobs.get(job_id)
+            job = self._jobs.get(job_id)
+            if job is not None:
+                return job
+        if self._persistence is not None:
+            # The row may have been written by a previous process. Loading it
+            # here also makes status/audio URLs survive container restarts.
+            job = self._persistence.get(job_id)
+            if job is not None:
+                return self.restore(job)
+        return None
 
     def job_stats(self, job_id: str) -> dict:
         """Return real FIFO metadata for one job without exposing client IPs.
@@ -241,7 +369,14 @@ class JobQueue:
         return None
 
     def _prune_locked(self) -> None:
-        cutoff = time.time() - self._retention_seconds
+        now = time.time()
+        cutoff = now - self._retention_seconds
+        if self._persistence is not None and now - self._last_store_prune >= 60.0:
+            try:
+                self._persistence.prune(cutoff)
+                self._last_store_prune = now
+            except Exception:
+                logger.exception("Could not prune durable clone jobs")
         expired = [
             jid for jid, job in self._jobs.items()
             if job.finished_at is not None and job.finished_at < cutoff
@@ -304,7 +439,16 @@ class JobQueue:
                         "completed_chunks": 0,
                     })
             for expired_job in expired:
+                try:
+                    self.persist(expired_job, force=True)
+                except Exception:
+                    logger.exception("Could not persist expired job %s", expired_job.job_id)
                 self._cleanup(expired_job)
+            if job is not None:
+                try:
+                    self.persist(job, force=True)
+                except Exception:
+                    logger.exception("Could not persist processing job %s", job.job_id)
             if job is None:
                 continue
             try:
@@ -320,7 +464,14 @@ class JobQueue:
                         "message": "Generation failed. No audio was produced.",
                         "percent": None,
                     })
-                self._cleanup(job)
+                try:
+                    self.persist(job, force=True)
+                except Exception:
+                    logger.exception("Could not persist failed job %s", job.job_id)
+            # Synthesis normally removes its own temporary reference, but
+            # recovery can fail before _generate() is entered. Always run the
+            # job cleanup on this worker path as well.
+            self._cleanup(job)
 
 
 class QueueFullError(RuntimeError):
