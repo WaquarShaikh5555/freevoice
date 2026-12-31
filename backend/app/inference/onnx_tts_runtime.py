@@ -125,7 +125,6 @@ def _snapshot_download_repo(
     snapshot_download(
         repo_id=repo_id,
         local_dir=str(local_dir),
-        local_dir_use_symlinks=False,
         allow_patterns=list(allow_patterns),
     )
 
