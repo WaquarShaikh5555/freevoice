@@ -2,6 +2,9 @@ name: Temporary public recovery smoke
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - arena/3ba5a4fe-freevoice
 
 jobs:
   recovery-smoke:
