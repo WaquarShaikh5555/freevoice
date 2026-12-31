@@ -16,7 +16,7 @@ jobs:
           API_URL: https://voice.eternalz.me/api/moss
           IDEMPOTENCY_KEY: freevoice-site-moss-smoke-20261231
         run: |
-          git show a725a92:.github/clone-reference.b64 > /tmp/freevoice-site-reference.b64
+          git show a725a92f2ff0a32a3eeccd4ba7c74b08ba4efe57:.github/clone-reference.b64 > /tmp/freevoice-site-reference.b64
           python - <<'PY'
           import base64
           import io
