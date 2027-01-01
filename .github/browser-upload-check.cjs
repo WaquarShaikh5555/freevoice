@@ -21,15 +21,28 @@ const { chromium } = require('/tmp/freevoice-browser/node_modules/playwright');
   page.on('console', (message) => {
     if (message.type() === 'error') consoleErrors.push(message.text());
   });
-  page.on('request', (request) => {
-    if (!request.url().includes('/api/moss/generate/clone')) return;
-    const body = request.postDataBuffer();
-    upload = {
-      url: request.url(),
-      bytes: body ? body.length : null,
-      hasMp3Name: body ? body.includes(Buffer.from('freevoice-large-reference.mp3')) : false,
-      hasWavName: body ? body.includes(Buffer.from('freevoice-large-reference.wav')) : false,
-    };
+  // Chromium does not expose multipart bodies on every request event. Capture
+  // the same request through Playwright's route API, then continue it unchanged
+  // so this remains a real public submission rather than a mocked conversion.
+  await page.route('**/api/moss/generate/clone', async (route) => {
+    const request = route.request();
+    if (request.method() === 'POST') {
+      const body = request.postDataBuffer();
+      const text = request.postData();
+      upload = {
+        url: request.url(),
+        bytes: body ? body.length : text ? Buffer.byteLength(text) : null,
+        hasMp3Name: body
+          ? body.includes(Buffer.from('freevoice-large-reference.mp3'))
+          : Boolean(text && text.includes('freevoice-large-reference.mp3')),
+        hasWavName: body
+          ? body.includes(Buffer.from('freevoice-large-reference.wav'))
+          : Boolean(text && text.includes('freevoice-large-reference.wav')),
+        contentType: request.headers()['content-type'] || null,
+        contentLength: request.headers()['content-length'] || null,
+      };
+    }
+    await route.continue();
   });
   page.on('response', (response) => {
     if (response.url().includes('/api/moss/jobs/')) jobResponses.push({ url: response.url(), status: response.status() });
