@@ -32,7 +32,6 @@ const { chromium } = require('/tmp/freevoice-browser/node_modules/playwright');
     };
   });
   page.on('response', (response) => {
-    if (response.url().includes('/api/moss/generate/clone')) cloneResponses.push(response.status());
     if (response.url().includes('/api/moss/jobs/')) jobResponses.push({ url: response.url(), status: response.status() });
   });
 
@@ -58,11 +57,51 @@ const { chromium } = require('/tmp/freevoice-browser/node_modules/playwright');
       const button = Array.from(document.querySelectorAll('button')).find((item) => item.textContent.includes('Clone voice & generate'));
       return button && !button.disabled;
     }, null, { timeout: 90000 });
+    const cloneResponsePromise = page.waitForResponse((response) =>
+      response.url().includes('/api/moss/generate/clone') && response.request().method() === 'POST',
+    { timeout: 60000 });
     await generate.click();
+    const cloneResponse = await cloneResponsePromise;
+    const cloneBody = await cloneResponse.text();
+    cloneResponses.push({ status: cloneResponse.status(), body: cloneBody });
+    console.log('LARGE_UPLOAD_CLONE_RESPONSE ' + JSON.stringify(cloneResponses.at(-1)));
+    if (cloneResponse.status() === 413) throw new Error('The clone request still returned 413');
+    if (!cloneResponse.ok()) throw new Error(`Clone submission failed: ${cloneResponse.status()} ${cloneBody}`);
+    let created;
+    try {
+      created = JSON.parse(cloneBody);
+    } catch {
+      throw new Error(`Clone submission returned non-JSON: ${cloneBody}`);
+    }
+    if (!created.job_id) throw new Error(`Clone response has no job ID: ${cloneBody}`);
+    if (created.status === 'failed') throw new Error(`Clone job failed immediately: ${cloneBody}`);
+
+    // Poll the durable job directly so a failed/expired job is reported now,
+    // rather than waiting ten minutes for an audio element that will never appear.
+    const deadline = Date.now() + 600000;
+    let job = null;
+    while (Date.now() < deadline) {
+      const response = await page.evaluate(async (id) => {
+        const result = await fetch(`/api/moss/jobs/${id}`, { cache: 'no-store' });
+        return { status: result.status, body: await result.json() };
+      }, created.job_id);
+      jobResponses.push({ url: `/api/moss/jobs/${created.job_id}`, status: response.status });
+      if (response.status === 200 && (response.body.status === 'completed' || response.body.status === 'failed')) {
+        job = response;
+        break;
+      }
+      if (response.status === 404) throw new Error(`Durable job disappeared: ${JSON.stringify(response)}`);
+      await page.waitForTimeout(1200);
+    }
+    if (!job) throw new Error(`Timed out waiting for durable job ${created.job_id}`);
+    console.log('LARGE_UPLOAD_JOB_RESULT ' + JSON.stringify(job));
+    if (job.status !== 200 || job.body.status !== 'completed') {
+      throw new Error(`Job did not complete: ${JSON.stringify(job)}`);
+    }
 
     await page.waitForFunction(() => Array.from(document.querySelectorAll('audio')).some((audio) =>
       audio.src.includes('/api/moss/audio/') && audio.readyState >= 2 && audio.duration > 0 && !audio.error,
-    ), null, { timeout: 600000 });
+    ), null, { timeout: 60000 });
     const audioInfo = await page.evaluate(() => {
       const element = Array.from(document.querySelectorAll('audio')).find((item) => item.src.includes('/api/moss/audio/') && item.duration > 0);
       if (!element) throw new Error('No generated audio element');
@@ -82,13 +121,10 @@ const { chromium } = require('/tmp/freevoice-browser/node_modules/playwright');
       const element = Array.from(document.querySelectorAll('audio')).find((item) => item.src.includes('/api/moss/audio/') && item.duration > 0);
       return element && element.currentTime > 0 && !element.error;
     }, null, { timeout: 30000 });
-    const jobId = audioInfo.src.match(/([a-f0-9]{32})/)?.[1];
-    if (!jobId) throw new Error('Could not identify the generated job');
-    const job = await page.evaluate(async (id) => {
-      const response = await fetch(`/api/moss/jobs/${id}`, { cache: 'no-store' });
-      return { status: response.status, body: await response.json() };
-    }, jobId);
-    if (job.status !== 200 || job.body.status !== 'completed') throw new Error(`Job did not complete: ${JSON.stringify(job)}`);
+    const jobId = created.job_id;
+    if (!audioInfo.src.includes(`/api/moss/audio/${jobId}`)) {
+      throw new Error(`Generated audio does not belong to job ${jobId}: ${audioInfo.src}`);
+    }
 
     const downloadPromise = page.waitForEvent('download', { timeout: 30000 });
     await page.getByRole('link', { name: /Download WAV/ }).click();
@@ -99,7 +135,6 @@ const { chromium } = require('/tmp/freevoice-browser/node_modules/playwright');
     if (!upload || upload.bytes === null || upload.bytes >= fs.statSync(source).size || upload.bytes > 4718592 || !upload.hasMp3Name || upload.hasWavName) {
       throw new Error(`Unexpected clone upload: ${JSON.stringify(upload)}`);
     }
-    if (cloneResponses.includes(413)) throw new Error('The clone request still returned 413');
     if (pageErrors.length) throw new Error(`Browser errors: ${pageErrors.join(' | ')}`);
     const result = {
       job_id: jobId,
