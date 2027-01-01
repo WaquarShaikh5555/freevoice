@@ -496,15 +496,19 @@ class OnnxTtsRuntime(OrtCpuRuntime):
         downsample_rate = int(codec_config["downsample_rate"])
         num_quantizers = int(codec_config["num_quantizers"])
         # The non-streaming codec encoder materializes attention activations for
-        # the complete input. A single long pass can exceed the worker's memory
-        # limit even though short references work. Keep each pass within the
-        # codec's 10-second context and restate two seconds at each seam so the
-        # encoder has context on both sides. Repeated frames are then removed.
+        # the complete input. Published measurements for this graph are about
+        # 1.35 GB at 10 seconds and 4.55 GB at 20 seconds; a 10-second pass is
+        # therefore still unsafe on the daemon's small CPU instance. Use a
+        # four-second pass and a two-second overlap, aligned to codec frames so
+        # repeated frames can be removed without changing the sample grid.
         # FREEVoice PATCH: bounded windows prevent long-reference OOM failures.
-        max_window_samples = sample_rate * 10
-        overlap_samples = sample_rate * 2
-        overlap_frames = overlap_samples // downsample_rate
-        if overlap_frames <= 0 or max_window_samples <= overlap_samples:
+        max_window_frames = max(1, int(round(sample_rate * 4 / downsample_rate)))
+        overlap_frames = max(1, int(round(sample_rate * 2 / downsample_rate)))
+        if overlap_frames >= max_window_frames:
+            overlap_frames = max(1, max_window_frames // 2)
+        max_window_samples = max_window_frames * downsample_rate
+        overlap_samples = overlap_frames * downsample_rate
+        if max_window_samples <= overlap_samples:
             raise ValueError("Codec window configuration is invalid.")
 
         windows: list[tuple[int, int, int]] = []
@@ -523,29 +527,56 @@ class OnnxTtsRuntime(OrtCpuRuntime):
                 offset = next_offset
 
         prompt_audio_codes: list[list[int]] = []
-        for offset, size, drop_frames in windows:
+        report_progress(
+            stage="preparing",
+            message=f"Encoding the reference recording in {len(windows)} bounded window(s).",
+            percent=0.0,
+            current_chunk=0,
+            total_chunks=len(windows),
+            completed_chunks=0,
+        )
+        for window_index, (offset, size, drop_frames) in enumerate(windows):
             window = np.ascontiguousarray(waveform[:, :, offset : offset + size])
-            outputs = self.sessions["codec_encode"].run(
-                None,
-                {
-                    "waveform": window,
-                    "input_lengths": np.asarray([size], dtype=np.int32),
-                },
-            )
-            output_names = [output.name for output in self.sessions["codec_encode"].get_outputs()]
-            named_outputs = dict(zip(output_names, outputs, strict=True))
-            audio_codes = np.asarray(named_outputs["audio_codes"], dtype=np.int32)
-            audio_code_lengths = np.asarray(named_outputs["audio_code_lengths"], dtype=np.int32)
-            code_length = int(audio_code_lengths.reshape(-1)[0])
-            if code_length <= 0 or audio_codes.shape[0] < 1 or audio_codes.shape[1] < code_length:
-                raise ValueError("The codec encoder returned invalid reference audio codes.")
-            for frame_index in range(min(drop_frames, code_length), code_length):
-                prompt_audio_codes.append(
-                    [int(audio_codes[0, frame_index, quantizer_index]) for quantizer_index in range(num_quantizers)]
+            try:
+                outputs = self.sessions["codec_encode"].run(
+                    None,
+                    {
+                        "waveform": window,
+                        "input_lengths": np.asarray([size], dtype=np.int32),
+                    },
                 )
-            # Do not keep the previous window's output tensors alive while the
-            # next ONNX call allocates its activations.
-            del outputs, named_outputs, audio_codes, audio_code_lengths, window
+                output_names = [output.name for output in self.sessions["codec_encode"].get_outputs()]
+                named_outputs = dict(zip(output_names, outputs, strict=True))
+                audio_codes = np.asarray(named_outputs["audio_codes"], dtype=np.int32)
+                audio_code_lengths = np.asarray(named_outputs["audio_code_lengths"], dtype=np.int32)
+                code_length = int(audio_code_lengths.reshape(-1)[0])
+                if code_length <= 0 or audio_codes.shape[0] < 1 or audio_codes.shape[1] < code_length:
+                    raise ValueError("The codec encoder returned invalid reference audio codes.")
+                for frame_index in range(min(drop_frames, code_length), code_length):
+                    prompt_audio_codes.append(
+                        [int(audio_codes[0, frame_index, quantizer_index]) for quantizer_index in range(num_quantizers)]
+                    )
+            finally:
+                # Do not keep the previous window's output tensors alive while
+                # the next ONNX call allocates its activations. The encoder
+                # session itself has its CPU arena disabled in OrtCpuRuntime.
+                del window
+                if "outputs" in locals():
+                    del outputs
+                if "named_outputs" in locals():
+                    del named_outputs
+                if "audio_codes" in locals():
+                    del audio_codes
+                if "audio_code_lengths" in locals():
+                    del audio_code_lengths
+            report_progress(
+                stage="preparing",
+                message=f"Encoded reference window {window_index + 1} of {len(windows)}.",
+                percent=((window_index + 1) / len(windows)) * 100.0,
+                current_chunk=window_index + 1,
+                total_chunks=len(windows),
+                completed_chunks=window_index + 1,
+            )
         if not prompt_audio_codes:
             raise ValueError("The codec encoder returned no reference audio codes.")
         return prompt_audio_codes
@@ -700,6 +731,15 @@ class OnnxTtsRuntime(OrtCpuRuntime):
             enable_normalize_tts_text=enable_normalize_tts_text,
         )
         prepared_text = str(prepared_texts["text"])
+        if prompt_audio_path is not None:
+            report_progress(
+                stage="preparing",
+                message="Decoding the reference recording for voice cloning.",
+                percent=0.0,
+                current_chunk=0,
+                total_chunks=None,
+                completed_chunks=0,
+            )
         prompt_audio_codes = self.resolve_prompt_audio_codes(voice=voice, prompt_audio_path=prompt_audio_path)
         text_chunks = self.split_voice_clone_text(prepared_text, max_tokens=int(voice_clone_max_text_tokens))
         if not text_chunks:

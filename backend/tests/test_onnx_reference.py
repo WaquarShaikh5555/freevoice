@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from app.inference.onnx_tts_runtime import OnnxTtsRuntime
+from app.inference.ort_cpu_runtime import OrtCpuRuntime
 
 
 class FakeCodecSession:
@@ -64,15 +65,15 @@ def test_long_reference_uses_bounded_overlapping_windows(monkeypatch):
 
     codes = runtime.encode_reference_audio("reference.wav")
 
-    # 10 s windows advance by 8 s; the final 4 s window is also bounded.
-    assert session.calls == [480000, 480000, 480000, 192000]
-    assert max(session.calls) == 480000
+    # Four-second windows advance by two seconds; every pass is bounded.
+    assert session.calls == [192000] * 13
+    assert max(session.calls) == 192000
     # Each subsequent window drops its 2 s / 25-frame repeated prefix. The
-    # fake graph's padding frame makes the expected total 354 frames.
-    assert len(codes) == 354
+    # fake graph's padding frame makes the expected total 363 frames.
+    assert len(codes) == 363
     # The second window starts at fake frame 25, proving the seam was dropped.
-    assert codes[126] == [1025, 1026]
-    assert codes[-1][0] >= 3000
+    assert codes[51] == [1025, 1026]
+    assert codes[-1][0] >= 12000
 
 
 def test_empty_reference_is_rejected_before_codec(monkeypatch):
@@ -82,3 +83,27 @@ def test_empty_reference_is_rejected_before_codec(monkeypatch):
     with pytest.raises(ValueError, match="empty"):
         runtime.encode_reference_audio("reference.wav")
     assert session.calls == []
+
+
+def test_codec_session_can_disable_cpu_arena_retention(monkeypatch, tmp_path):
+    captured = []
+
+    class FakeOptions:
+        def __init__(self):
+            self.enable_cpu_mem_arena = True
+
+    class FakeSession:
+        def __init__(self, _path, *, sess_options, providers):
+            captured.append((sess_options, providers))
+
+    monkeypatch.setattr("app.inference.ort_cpu_runtime.ort.SessionOptions", FakeOptions)
+    monkeypatch.setattr("app.inference.ort_cpu_runtime.ort.InferenceSession", FakeSession)
+    runtime = object.__new__(OrtCpuRuntime)
+    runtime.thread_count = 1
+    runtime.ort_providers = ["CPUExecutionProvider"]
+    runtime.execution_provider = "cpu"
+
+    runtime._session(tmp_path / "codec.onnx", disable_cpu_mem_arena=True)
+
+    assert captured[0][0].enable_cpu_mem_arena is False
+    assert captured[0][1] == ["CPUExecutionProvider"]

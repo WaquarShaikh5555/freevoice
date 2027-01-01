@@ -390,7 +390,10 @@ class SynthesisService:
                 "prompt_audio_path": str(reference_path) if reference_path else None,
                 "output_audio_path": output_path,
                 "prompt_text": reference_transcript or "",
-                "streaming": False,
+                # Clone references and generated utterances can be long. The
+                # incremental codec decoder bounds attention memory instead of
+                # materializing the full utterance in one ONNX call.
+                "streaming": reference_path is not None,
                 "enable_wetext": settings.enable_wetext,
                 "enable_normalize_tts_text": settings.enable_normalize_tts_text,
             }

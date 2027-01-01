@@ -382,11 +382,17 @@ class OrtCpuRuntime:
                 return rewritten
         return resolved
 
-    def _session(self, path_value: Path) -> ort.InferenceSession:
+    def _session(self, path_value: Path, *, disable_cpu_mem_arena: bool = False) -> ort.InferenceSession:
         options = ort.SessionOptions()
         options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         options.intra_op_num_threads = self.thread_count
         options.inter_op_num_threads = 1
+        if disable_cpu_mem_arena:
+            # The non-streaming codec graphs allocate attention activations in
+            # proportion to the input length. ONNX Runtime's default CPU arena
+            # keeps the largest allocation alive after the call returns, which
+            # can eventually exhaust a small daemon even with shorter windows.
+            options.enable_cpu_mem_arena = False
         session = ort.InferenceSession(str(path_value), sess_options=options, providers=self.ort_providers)
         if self.execution_provider == EXECUTION_PROVIDER_CUDA and "CUDAExecutionProvider" not in session.get_providers():
             raise RuntimeError(
@@ -417,8 +423,14 @@ class OrtCpuRuntime:
                 if self.tts_meta["files"].get("local_cached_step")
                 else {}
             ),
-            "codec_encode": self._session(codec_dir / self.codec_meta["files"]["encode"]),
-            "codec_decode": self._session(codec_dir / self.codec_meta["files"]["decode_full"]),
+            "codec_encode": self._session(
+                codec_dir / self.codec_meta["files"]["encode"],
+                disable_cpu_mem_arena=True,
+            ),
+            "codec_decode": self._session(
+                codec_dir / self.codec_meta["files"]["decode_full"],
+                disable_cpu_mem_arena=True,
+            ),
             "codec_decode_step": self._session(codec_dir / self.codec_meta["files"]["decode_step"]),
         }
 
