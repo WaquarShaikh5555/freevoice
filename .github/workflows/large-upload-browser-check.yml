@@ -1,58 +1,71 @@
-name: Temporary large upload browser check
+name: Temporary ONNX codec diagnostic
 
 on:
-  # This check submits a real clone to the public backend. Run it manually
-  # after verifying the deployment instead of on every branch push.
   workflow_dispatch:
 
 jobs:
-  browser:
+  codec:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          fetch-depth: 0
-      - name: Install temporary Chromium runner
-        run: |
-          npm install --prefix /tmp/freevoice-browser playwright@1.66.1 --no-audit --no-fund
-          /tmp/freevoice-browser/node_modules/.bin/playwright install --with-deps chromium
-      - name: Prepare authorized synthetic large reference
-        run: |
-          git show a725a92f2ff0a32a3eeccd4ba7c74b08ba4efe57:.github/clone-reference.b64 | base64 --decode > /tmp/freevoice-authorized-reference.wav
-          python - <<'PY'
-          import wave
-          from pathlib import Path
-          src = Path('/tmp/freevoice-authorized-reference.wav')
-          out = Path('/tmp/freevoice-large-reference.wav')
-          with wave.open(str(src), 'rb') as w:
-              assert w.getnchannels() == 1 and w.getsampwidth() == 2 and w.getframerate() == 24000
-              pcm = w.readframes(w.getnframes())
-          samples = [int.from_bytes(pcm[i:i + 2], 'little', signed=True) for i in range(0, len(pcm), 2)]
-          samples.extend([0] * (int(3.2 * 24000) - len(samples)))
-          frames = bytearray()
-          for sample in samples:
-              value = (sample << 16).to_bytes(4, 'little', signed=True)
-              frames.extend(value * 2 * 8)
-          with wave.open(str(out), 'wb') as w:
-              w.setnchannels(2)
-              w.setsampwidth(4)
-              w.setframerate(192000)
-              w.writeframes(frames)
-          assert out.stat().st_size > 4.5 * 1024 * 1024
-          assert out.stat().st_size <= 10 * 1024 * 1024
-          print({'bytes': out.stat().st_size, 'duration_seconds': 3.2})
-          PY
-      - name: Verify large upload, playback, and download
+          python-version: '3.11'
+      - name: Install diagnostic dependencies
+        run: python -m pip install --disable-pip-version-check onnxruntime soundfile scipy numpy huggingface_hub
+      - name: Download official codec encoder
         env:
-          REFERENCE_PATH: /tmp/freevoice-large-reference.wav
-        run: node .github/browser-upload-check.cjs
-      - name: Upload browser diagnostics
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: large-upload-browser-${{ github.run_id }}
-          path: |
-            /tmp/freevoice-large-upload-result.json
-            /tmp/freevoice-browser-error.txt
-          if-no-files-found: ignore
+          HF_HUB_DISABLE_XET: '1'
+        run: |
+          python - <<'PY'
+          from huggingface_hub import snapshot_download
+          snapshot_download(
+              repo_id='OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX',
+              local_dir='/tmp/freevoice-codec-diagnostic',
+              allow_patterns=['moss_audio_tokenizer_encode.onnx', 'moss_audio_tokenizer_encode.data', 'codec_browser_onnx_meta.json'],
+              max_workers=2,
+          )
+          PY
+      - name: Probe codec context limits
+        run: |
+          set +e
+          for seconds in 3.2 10 20 27.8; do
+            echo "=== reference ${seconds}s ==="
+            REFERENCE_SECONDS="$seconds" python - <<'PY'
+          import os
+          import resource
+          from pathlib import Path
+          import numpy as np
+          import onnxruntime as ort
+          import soundfile as sf
+
+          seconds = float(os.environ['REFERENCE_SECONDS'])
+          root = Path('/tmp/freevoice-codec-diagnostic')
+          path = Path(f'/tmp/freevoice-codec-{seconds}.wav')
+          rate = 48000
+          samples = int(rate * seconds)
+          # Deterministic stereo speech-like test signal; no user audio is sent anywhere.
+          t = np.arange(samples, dtype=np.float32) / rate
+          tone = (0.1 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+          sf.write(path, np.column_stack([tone, tone]), rate, subtype='PCM_16')
+          data, sample_rate = sf.read(path, always_2d=True, dtype='float32')
+          waveform = np.ascontiguousarray(data.T)[np.newaxis, :, :]
+          options = ort.SessionOptions()
+          options.intra_op_num_threads = 1
+          options.inter_op_num_threads = 1
+          # Keep this CI probe below the runner's memory limit. A native OOM is
+          # still useful evidence, while the process remains isolated.
+          resource.setrlimit(resource.RLIMIT_AS, (5 * 1024**3, 5 * 1024**3))
+          session = ort.InferenceSession(str(root / 'moss_audio_tokenizer_encode.onnx'), sess_options=options, providers=['CPUExecutionProvider'])
+          print('inputs', [(item.name, item.shape, item.type) for item in session.get_inputs()], flush=True)
+          try:
+              outputs = session.run(None, {'waveform': waveform, 'input_lengths': np.asarray([waveform.shape[-1]], dtype=np.int32)})
+              print('OK', [(item.shape, item.dtype) for item in outputs], flush=True)
+          except Exception as exc:
+              print('EXCEPTION', type(exc).__name__, str(exc)[:5000], flush=True)
+              raise
+          PY
+            echo "probe exit=$?"
+          done
+          exit 0
