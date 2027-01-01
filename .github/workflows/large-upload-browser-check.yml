@@ -1,9 +1,9 @@
 name: Temporary large upload browser check
 
 on:
-  push:
-    branches:
-      - arena/3ba5a4fe-freevoice
+  # This check submits a real clone to the public backend. Run it manually
+  # after verifying the deployment instead of on every branch push.
+  workflow_dispatch:
 
 jobs:
   browser:

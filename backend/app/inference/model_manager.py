@@ -67,6 +67,7 @@ class ModelManager:
                 return
             self._state = "loading"
             self._error = None
+            self._ready.clear()
             self._thread = threading.Thread(target=self._load, name="freevoice-model-load", daemon=True)
             self._thread.start()
 
