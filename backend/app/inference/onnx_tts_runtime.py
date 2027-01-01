@@ -543,6 +543,9 @@ class OnnxTtsRuntime(OrtCpuRuntime):
                 prompt_audio_codes.append(
                     [int(audio_codes[0, frame_index, quantizer_index]) for quantizer_index in range(num_quantizers)]
                 )
+            # Do not keep the previous window's output tensors alive while the
+            # next ONNX call allocates its activations.
+            del outputs, named_outputs, audio_codes, audio_code_lengths, window
         if not prompt_audio_codes:
             raise ValueError("The codec encoder returned no reference audio codes.")
         return prompt_audio_codes
