@@ -1,58 +1,58 @@
-name: Temporary long-reference real inference check
+name: Temporary large upload browser check
 
 on:
+  # This check submits a real clone to the public backend. Run it manually
+  # after verifying the deployment instead of on every branch push.
   workflow_dispatch:
 
 jobs:
-  moss:
+  browser:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
-      - name: Install backend dependencies
-        run: python -m pip install --disable-pip-version-check -r backend/requirements.txt
-      - name: Download official MOSS assets
-        env:
-          HF_HUB_DISABLE_XET: '1'
+          fetch-depth: 0
+      - name: Install temporary Chromium runner
         run: |
-          python - <<'PY'
-          from pathlib import Path
-          from huggingface_hub import snapshot_download
-          root = Path('/tmp/freevoice-full-models')
-          tts = root / 'MOSS-TTS-Nano-100M-ONNX'
-          codec = root / 'MOSS-Audio-Tokenizer-Nano-ONNX'
-          tts.mkdir(parents=True, exist_ok=True)
-          codec.mkdir(parents=True, exist_ok=True)
-          snapshot_download(repo_id='OpenMOSS-Team/MOSS-TTS-Nano-100M-ONNX', local_dir=str(tts), allow_patterns=['*.onnx', '*.data', '*.json', 'tokenizer.model'], max_workers=2)
-          snapshot_download(repo_id='OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX', local_dir=str(codec), allow_patterns=['*.onnx', '*.data', '*.json'], max_workers=2)
-          print('downloaded', sum(p.stat().st_size for p in root.rglob('*') if p.is_file()), 'bytes')
-          PY
-      - name: Prepare 28 second synthetic reference
+          npm install --prefix /tmp/freevoice-browser playwright@1.66.1 --no-audit --no-fund
+          /tmp/freevoice-browser/node_modules/.bin/playwright install --with-deps chromium
+      - name: Prepare authorized synthetic large reference
         run: |
+          git show a725a92f2ff0a32a3eeccd4ba7c74b08ba4efe57:.github/clone-reference.b64 | base64 --decode > /tmp/freevoice-authorized-reference.wav
           python - <<'PY'
+          import wave
           from pathlib import Path
-          import numpy as np
-          import soundfile as sf
-          rate = 48000
-          seconds = 28
-          t = np.arange(rate * seconds, dtype=np.float32) / rate
-          envelope = 0.5 + 0.5 * np.sin(2 * np.pi * 0.7 * t)
-          mono = (0.08 * envelope * np.sin(2 * np.pi * 220 * t) + 0.03 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
-          stereo = np.column_stack([mono, mono])
-          path = Path('/tmp/freevoice-long-reference.wav')
-          sf.write(path, stereo, rate, subtype='PCM_16')
-          print({'seconds': len(stereo) / rate, 'bytes': path.stat().st_size})
+          src = Path('/tmp/freevoice-authorized-reference.wav')
+          out = Path('/tmp/freevoice-large-reference.wav')
+          with wave.open(str(src), 'rb') as w:
+              assert w.getnchannels() == 1 and w.getsampwidth() == 2 and w.getframerate() == 24000
+              pcm = w.readframes(w.getnframes())
+          samples = [int.from_bytes(pcm[i:i + 2], 'little', signed=True) for i in range(0, len(pcm), 2)]
+          samples.extend([0] * (int(3.2 * 24000) - len(samples)))
+          frames = bytearray()
+          for sample in samples:
+              value = (sample << 16).to_bytes(4, 'little', signed=True)
+              frames.extend(value * 2 * 8)
+          with wave.open(str(out), 'wb') as w:
+              w.setnchannels(2)
+              w.setsampwidth(4)
+              w.setframerate(192000)
+              w.writeframes(frames)
+          assert out.stat().st_size > 4.5 * 1024 * 1024
+          assert out.stat().st_size <= 10 * 1024 * 1024
+          print({'bytes': out.stat().st_size, 'duration_seconds': 3.2})
           PY
-      - name: Run real long-reference clone
+      - name: Verify large upload, playback, and download
         env:
-          MODEL_DIR: /tmp/freevoice-full-models
-          TMP_DIR: /tmp/freevoice-smoke-tmp
-          TTS_ENGINE: moss
-          CPU_THREADS: '1'
-          ENABLE_WETEXT: 'false'
-          ENABLE_NORMALIZE_TTS_TEXT: 'false'
-          HF_HUB_DISABLE_XET: '1'
-        run: python backend/scripts/smoke_inference.py --mode clone --reference-audio /tmp/freevoice-long-reference.wav --reference-transcript 'This is a FreeVoice voice cloning test.' --text 'This is a FreeVoice long reference test.' --output-dir /tmp/freevoice-smoke-output
+          REFERENCE_PATH: /tmp/freevoice-large-reference.wav
+        run: node .github/browser-upload-check.cjs
+      - name: Upload browser diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: large-upload-browser-${{ github.run_id }}
+          path: |
+            /tmp/freevoice-large-upload-result.json
+            /tmp/freevoice-browser-error.txt
+          if-no-files-found: ignore
