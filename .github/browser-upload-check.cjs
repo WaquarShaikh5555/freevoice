@@ -161,5 +161,10 @@ const { chromium } = require('/tmp/freevoice-browser/node_modules/playwright');
   }
 })().catch((error) => {
   console.error('LARGE_UPLOAD_BROWSER_FAILED ' + error.stack);
+  try {
+    fs.writeFileSync('/tmp/freevoice-browser-error.txt', error.stack || String(error));
+  } catch {
+    // The console remains the primary diagnostic if /tmp is unavailable.
+  }
   process.exitCode = 1;
 });
