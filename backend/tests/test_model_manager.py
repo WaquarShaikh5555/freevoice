@@ -85,6 +85,9 @@ def test_start_reloads_after_failed_loader(monkeypatch):
     monkeypatch.setattr(ModelManager, "_load", load)
     manager.start()
     assert first_load_finished.wait(1)
+    assert manager._thread is not None
+    manager._thread.join(1)
+    assert not manager._thread.is_alive()
     assert manager.state == "failed"
     assert not manager.wait_ready(0)
 
