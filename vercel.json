@@ -5,7 +5,7 @@
       "root": "backend/",
       "entrypoint": "Dockerfile.moss",
       "command": ["python", "-m", "app.worker"],
-      "instances": { "iad1": 0 },
+      "instances": { "iad1": 1 },
       "terminationGracePeriodSeconds": 1800
     }
   }
