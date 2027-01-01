@@ -30,29 +30,21 @@ jobs:
           snapshot_download(repo_id='OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX', local_dir=str(codec), allow_patterns=['*.onnx', '*.data', '*.json'], max_workers=2)
           print('downloaded', sum(p.stat().st_size for p in root.rglob('*') if p.is_file()), 'bytes')
           PY
-      - name: Prepare 28 second authorized synthetic reference
+      - name: Prepare 28 second synthetic reference
         run: |
-          git show a725a92f2ff0a32a3eeccd4ba7c74b08ba4efe57:.github/clone-reference.b64 | base64 --decode > /tmp/freevoice-authorized-reference.wav
           python - <<'PY'
-          import wave
           from pathlib import Path
           import numpy as np
           import soundfile as sf
-          source = Path('/tmp/freevoice-authorized-reference.wav')
-          data, rate = sf.read(source, always_2d=True, dtype='float32')
-          mono = data.mean(axis=1)
-          target_rate = 48000
-          target_samples = target_rate * 28
-          # Repeat the short authorized synthetic utterance to make a long,
-          # deterministic reference without sending any private audio anywhere.
-          from math import gcd
-          from scipy.signal import resample_poly
-          divisor = gcd(rate, target_rate)
-          resampled = resample_poly(mono, target_rate // divisor, rate // divisor).astype(np.float32)
-          repeated = np.tile(resampled, int(np.ceil(target_samples / len(resampled))) + 1)[:target_samples]
-          stereo = np.column_stack([repeated, repeated])
-          sf.write('/tmp/freevoice-long-reference.wav', stereo, target_rate, subtype='PCM_16')
-          print({'seconds': len(stereo) / target_rate, 'bytes': Path('/tmp/freevoice-long-reference.wav').stat().st_size})
+          rate = 48000
+          seconds = 28
+          t = np.arange(rate * seconds, dtype=np.float32) / rate
+          envelope = 0.5 + 0.5 * np.sin(2 * np.pi * 0.7 * t)
+          mono = (0.08 * envelope * np.sin(2 * np.pi * 220 * t) + 0.03 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+          stereo = np.column_stack([mono, mono])
+          path = Path('/tmp/freevoice-long-reference.wav')
+          sf.write(path, stereo, rate, subtype='PCM_16')
+          print({'seconds': len(stereo) / rate, 'bytes': path.stat().st_size})
           PY
       - name: Run real long-reference clone
         env:
