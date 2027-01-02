@@ -1,137 +1,58 @@
-name: Temporary public long-reference verification
+name: Temporary large upload browser check
 
 on:
+  # This check submits a real clone to the public backend. Run it manually
+  # after verifying the deployment instead of on every branch push.
   workflow_dispatch:
 
 jobs:
-  public:
+  browser:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
-      - name: Install temporary MP3 encoder
-        run: python -m pip install --disable-pip-version-check lameenc
-      - name: Generate synthetic reference and submit public clone
-        env:
-          PUBLIC_BASE_URL: https://voice.eternalz.me/api/moss
+          fetch-depth: 0
+      - name: Install temporary Chromium runner
         run: |
+          npm install --prefix /tmp/freevoice-browser playwright@1.66.1 --no-audit --no-fund
+          /tmp/freevoice-browser/node_modules/.bin/playwright install --with-deps chromium
+      - name: Prepare authorized synthetic large reference
+        run: |
+          git show a725a92f2ff0a32a3eeccd4ba7c74b08ba4efe57:.github/clone-reference.b64 | base64 --decode > /tmp/freevoice-authorized-reference.wav
           python - <<'PY'
-          import math
-          import struct
           import wave
           from pathlib import Path
-          rate = 48000
-          seconds = 28
-          path = Path('/tmp/freevoice-public-reference.wav')
-          with wave.open(str(path), 'wb') as output:
-              output.setnchannels(2)
-              output.setsampwidth(2)
-              output.setframerate(rate)
-              for index in range(rate * seconds):
-                  t = index / rate
-                  envelope = 0.5 + 0.5 * math.sin(2 * math.pi * 0.7 * t)
-                  sample = int(32767 * (0.08 * envelope * math.sin(2 * math.pi * 220 * t) + 0.03 * math.sin(2 * math.pi * 440 * t)))
-                  output.writeframesraw(struct.pack('<hh', sample, sample))
-          import lameenc
-          with wave.open(str(path), 'rb') as source:
-              pcm = source.readframes(source.getnframes())
-          encoder = lameenc.Encoder()
-          encoder.set_bit_rate(64)
-          encoder.set_in_sample_rate(rate)
-          encoder.set_channels(2)
-          encoder.set_quality(2)
-          mp3_path = Path('/tmp/freevoice-public-reference.mp3')
-          mp3_path.write_bytes(encoder.encode(pcm) + encoder.flush())
-          assert mp3_path.stat().st_size < 4 * 1024 * 1024
-          print({'reference_bytes': mp3_path.stat().st_size, 'reference_seconds': seconds})
+          src = Path('/tmp/freevoice-authorized-reference.wav')
+          out = Path('/tmp/freevoice-large-reference.wav')
+          with wave.open(str(src), 'rb') as w:
+              assert w.getnchannels() == 1 and w.getsampwidth() == 2 and w.getframerate() == 24000
+              pcm = w.readframes(w.getnframes())
+          samples = [int.from_bytes(pcm[i:i + 2], 'little', signed=True) for i in range(0, len(pcm), 2)]
+          samples.extend([0] * (int(3.2 * 24000) - len(samples)))
+          frames = bytearray()
+          for sample in samples:
+              value = (sample << 16).to_bytes(4, 'little', signed=True)
+              frames.extend(value * 2 * 8)
+          with wave.open(str(out), 'wb') as w:
+              w.setnchannels(2)
+              w.setsampwidth(4)
+              w.setframerate(192000)
+              w.writeframes(frames)
+          assert out.stat().st_size > 4.5 * 1024 * 1024
+          assert out.stat().st_size <= 10 * 1024 * 1024
+          print({'bytes': out.stat().st_size, 'duration_seconds': 3.2})
           PY
-          curl --fail-with-body --silent --show-error \
-            -F 'reference_audio=@/tmp/freevoice-public-reference.mp3;type=audio/mpeg' \
-            -F 'reference_transcript=This is a FreeVoice voice cloning test.' \
-            -F 'text=This is a FreeVoice public long reference test.' \
-            -F 'language=en' \
-            -F 'consent=true' \
-            "$PUBLIC_BASE_URL/generate/clone" > /tmp/freevoice-public-clone.json
-          python - <<'PY'
-          import json
-          from pathlib import Path
-          created = json.loads(Path('/tmp/freevoice-public-clone.json').read_text())
-          assert created.get('job_id'), created
-          assert created.get('status') != 'failed', created
-          print('PUBLIC_CLONE_CREATED ' + json.dumps(created))
-          PY
-      - name: Poll durable job and validate downloadable audio
+      - name: Verify large upload, playback, and download
         env:
-          PUBLIC_BASE_URL: https://voice.eternalz.me/api/moss
-        run: |
-          python - <<'PY'
-          import audioop
-          import json
-          import time
-          import urllib.request
-          import wave
-          from pathlib import Path
-          base = __import__('os').environ['PUBLIC_BASE_URL'].rstrip('/')
-          created = json.loads(Path('/tmp/freevoice-public-clone.json').read_text())
-          job_id = created['job_id']
-          deadline = time.monotonic() + 600
-          job = None
-          while time.monotonic() < deadline:
-              with urllib.request.urlopen(f'{base}/jobs/{job_id}', timeout=30) as response:
-                  job = json.load(response)
-              print('PUBLIC_JOB_POLL ' + json.dumps(job))
-              if job.get('status') == 'completed':
-                  break
-              if job.get('status') == 'failed':
-                  raise RuntimeError(f"Public clone failed: {job}")
-              time.sleep(2)
-          if not job or job.get('status') != 'completed':
-              raise RuntimeError(f'Public clone did not complete: {job}')
-          audio_url = job.get('audio_url')
-          if not audio_url:
-              raise RuntimeError(f'Completed job has no audio URL: {job}')
-          audio_endpoint = audio_url if audio_url.startswith('http') else base + audio_url
-          with urllib.request.urlopen(audio_endpoint, timeout=60) as response:
-              audio = response.read()
-              content_type = response.headers.get('Content-Type', '')
-          assert audio[:4] == b'RIFF' and audio[8:12] == b'WAVE', content_type
-          assert content_type.lower().startswith('audio/wav'), content_type
-          output = Path('/tmp/freevoice-public-output.wav')
-          output.write_bytes(audio)
-          with wave.open(str(output), 'rb') as wav:
-              frames = wav.getnframes()
-              rate = wav.getframerate()
-              channels = wav.getnchannels()
-              width = wav.getsampwidth()
-              pcm = wav.readframes(frames)
-          assert frames > 0 and rate == 48000 and channels == 2 and width == 2
-          rms = audioop.rms(pcm, width)
-          assert rms > 0, 'Generated WAV is silent'
-          result = {
-              'job_id': job_id,
-              'job_status': job['status'],
-              'audio_url': audio_endpoint,
-              'content_type': content_type,
-              'download_bytes': len(audio),
-              'duration_seconds': frames / rate,
-              'sample_rate': rate,
-              'channels': channels,
-              'rms': rms,
-              'reference_seconds': 28,
-          }
-          Path('/tmp/freevoice-public-result.json').write_text(json.dumps(result, indent=2))
-          print('PUBLIC_LONG_REFERENCE_RESULT ' + json.dumps(result))
-          PY
-      - name: Save public verification result
+          REFERENCE_PATH: /tmp/freevoice-large-reference.wav
+        run: node .github/browser-upload-check.cjs
+      - name: Upload browser diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: public-long-reference-${{ github.run_id }}
+          name: large-upload-browser-${{ github.run_id }}
           path: |
-            /tmp/freevoice-public-result.json
-            /tmp/freevoice-public-clone.json
-            /tmp/freevoice-public-output.wav
+            /tmp/freevoice-large-upload-result.json
+            /tmp/freevoice-browser-error.txt
           if-no-files-found: ignore
