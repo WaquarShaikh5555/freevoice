@@ -32,9 +32,13 @@ jobs:
           for repo_id, destination in repos.items():
               print(f"Downloading {repo_id} -> {destination}", flush=True)
               snapshot_download(repo_id=repo_id, local_dir=str(destination))
-              files = [p for p in destination.rglob("*") if p.is_file() and not p.name.startswith(".git")]
+              files = [
+                  p for p in destination.rglob("*")
+                  if p.is_file() and ".cache" not in p.parts and not p.name.startswith(".git")
+              ]
               assert files, f"No files downloaded for {repo_id}"
-              assert all(p.stat().st_size > 0 for p in files), f"Empty file in {repo_id}"
+              empty = [str(p) for p in files if p.stat().st_size == 0]
+              assert not empty, f"Empty asset files in {repo_id}: {empty}"
               print(f"Downloaded {len(files)} files, {sum(p.stat().st_size for p in files)} bytes", flush=True)
           PY
       - name: Create unreferenced Git snapshot
@@ -95,7 +99,10 @@ jobs:
           manifest_files = []
           total_bytes = 0
           for root, prefix in roots:
-              for source in sorted(p for p in root.rglob("*") if p.is_file() and not p.name.startswith(".git")):
+              for source in sorted(
+                  p for p in root.rglob("*")
+                  if p.is_file() and ".cache" not in p.parts and not p.name.startswith(".git")
+              ):
                   relative = source.relative_to(root).as_posix()
                   data = source.read_bytes()
                   digest = hashlib.sha256(data).hexdigest()
